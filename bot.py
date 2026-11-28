@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (STRONG CLEAN M1 60s, CANDLE STRUCTURE GUARD, >=92% PAYOUT, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (CLEAN M1 60s, BALANCED GUARD, >=92% PAYOUT, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -27,16 +27,16 @@ MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
 MAX_STREAM_PAIRS = 4      # Siveye 4 pè (A, B, C, D) sou /v1/stream
 
 MIN_CONFIDENCE = 80.0     # Konfyans pwòp e solid (>= 80%)
-MIN_ADX = 22.0            # Filtè fòs tandans sou M1 OTC
+MIN_ADX = 21.5            # Filtè fòs tandans sou M1 OTC
 
 CANDLE_LIMIT = 100
 MIN_CANDLES = 55
 MAX_RECONNECTS = 5
 
-# Evite vye mache ekzotik ki gen gwo twou / spik brital sou 60s
+# Evite mache ki gen spik brital / mouvman pa pwòp sou 60s
 TOXIC_CURRENCIES = (
     "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "THB",
-    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR"
+    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "MAD", "YER"
 )
 
 API_CONNECT_TIMEOUT = 4
@@ -84,7 +84,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/5.5",
+            "User-Agent": "RomarioProM1/5.7",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -429,9 +429,9 @@ def calc_adx_aligned(candles, period=14):
 
 
 # =====================================================
-# 3. EVALYASYON 6 ENDIKATÈ YO + FILTÈ STRIKTI BOUJI M1
+# 3. EVALYASYON 6 ENDIKATÈ YO + KOREKSYON DOUS KI PA BLOKE
 # =====================================================
-def evaluate_six_indicators(candles):
+def evaluate_six_indicators(candles, require_live_alignment=False):
     if len(candles) < MIN_CANDLES:
         return None, "not enough candles"
 
@@ -484,9 +484,9 @@ def evaluate_six_indicators(candles):
 
     # 3. RSI (14) (2 pwen)
     rsi_val = rsi14[-1]
-    if 50.0 < rsi_val <= 68.0:
+    if 50.0 < rsi_val <= 69.0:
         score_call += 2
-    elif 32.0 <= rsi_val < 50.0:
+    elif 31.0 <= rsi_val < 50.0:
         score_put += 2
 
     # 4. Bollinger Bands (20, 2) (2 pwen)
@@ -502,17 +502,17 @@ def evaluate_six_indicators(candles):
     else:
         bb_state = "Milieu bas"
 
-    if price > bb_mid[-1] and bb_pos <= 0.78:
+    if price > bb_mid[-1] and bb_pos <= 0.80:
         score_call += 2
-    elif price < bb_mid[-1] and bb_pos >= 0.22:
+    elif price < bb_mid[-1] and bb_pos >= 0.20:
         score_put += 2
 
     # 5. Stochastique (14, 3, 3) (2 pwen)
     sk = stoch_k[-1]
     sd = stoch_d[-1]
-    if sk > sd and 25.0 <= sk <= 76.0:
+    if sk > sd and 21.5 <= sk <= 78.5:
         score_call += 2
-    elif sk < sd and 24.0 <= sk <= 75.0:
+    elif sk < sd and 21.5 <= sk <= 78.5:
         score_put += 2
 
     # 6. ADX (14) (2 pwen)
@@ -534,7 +534,7 @@ def evaluate_six_indicators(candles):
     )
 
     if adx_val < MIN_ADX:
-        return None, f"{diag} adx_below_{MIN_ADX:.0f}"
+        return None, f"{diag} adx_below_{MIN_ADX:.1f}"
 
     adx_bonus = min(4.0, max(0.0, (adx_val - MIN_ADX) * 0.25))
     score_bonus = min(4.0, max(0.0, (abs(score_call - score_put) - 4) * 0.5))
@@ -550,9 +550,10 @@ def evaluate_six_indicators(candles):
         if (
             ema_state != "Haussier"
             or macd_state != "Haussier"
-            or rsi_val > 68.0
-            or bb_pos > 0.78
+            or sk > 78.5
+            or bb_pos > 0.80
             or (prev_bearish and live_bearish)
+            or (require_live_alignment and bar["close"] < bar["open"] - 1e-12)
         ):
             return None, f"{diag} call_filtered"
         return {
@@ -571,9 +572,10 @@ def evaluate_six_indicators(candles):
         if (
             ema_state != "Baissier"
             or macd_state != "Baissier"
-            or rsi_val < 32.0
-            or bb_pos < 0.22
+            or sk < 21.5
+            or bb_pos < 0.20
             or (prev_bullish and live_bullish)
+            or (require_live_alignment and bar["close"] > bar["open"] + 1e-12)
         ):
             return None, f"{diag} put_filtered"
         return {
@@ -609,7 +611,7 @@ def build_live_window(symbol, histories, current_bar):
 
 
 def score_setup_quality(candles):
-    sig, _ = evaluate_six_indicators(candles)
+    sig, _ = evaluate_six_indicators(candles, require_live_alignment=False)
     if sig is not None:
         return round(100.0 + float(sig["win_prob"]), 2)
 
@@ -896,7 +898,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     staged_setups[symbol] = now
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
-                        signal_data, diag = evaluate_six_indicators(window)
+                        signal_data, diag = evaluate_six_indicators(window, require_live_alignment=False)
                         if signal_data:
                             entry_ts = compute_utc5_entry_timestamp(seconds_left_in_bar)
                             entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
@@ -927,7 +929,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 current["final_verified"] = True
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
-                    signal_data, diag = evaluate_six_indicators(window)
+                    signal_data, diag = evaluate_six_indicators(window, require_live_alignment=True)
                     if signal_data:
                         payout = payout_map.get(symbol, MIN_PAYOUT)
                         entry_ts = compute_utc5_entry_timestamp(seconds_left_in_bar)
