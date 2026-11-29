@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (CLEAN M1 60s, WIN/LOSS ALERT, BALANCED GUARD, >=92% PAYOUT, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (REAL HIST WIN%, +DI/-DI, EXHAUSTION/CANDLE/REVERSAL GUARD)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -26,9 +26,8 @@ MAX_SIGNALS_PER_RUN = 1   # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
 MAX_STREAM_PAIRS = 4      # Siveye 4 pè (A, B, C, D) sou /v1/stream
 
-MIN_CONFIDENCE = 80.0     # Konfyans pwòp e solid (>= 80%)
-MIN_ADX = 21.5            # Filtè fòs tandans sou M1 OTC
-MAX_ADX_COUNTER = 42.0    # Evite kouri dèyè ti rebondisman lè gwo mouvman opoze a twò agresif
+MIN_ADX = 20.0            # Filtè fòs tandans sou M1 OTC (balanse pou pa bloke)
+MIN_HIST_SAMPLES = 8      # Kantite minimòm ka istorik pou kalkile vrè % win reyèl
 
 CANDLE_LIMIT = 100
 MIN_CANDLES = 55
@@ -85,7 +84,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/5.8",
+            "User-Agent": "RomarioProM1/6.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -233,7 +232,7 @@ def send_cancelled_pair_alert(symbol, direction, reason, now_ts):
 
 
 # =====================================================
-# 2. KALKIL 6 ENDIKATÈ YO (RSI 14, MACD, BB, EMA 9/21, STOCH, ADX)
+# 2. KALKIL ENDIKATÈ YO (RSI 14, MACD, BB, EMA 9/21, STOCH, ADX +DI/-DI)
 # =====================================================
 def calc_ema_aligned(values, period):
     n = len(values)
@@ -364,11 +363,16 @@ def calc_stochastic_aligned(candles, k_period=14, d_period=3, smooth_k=3):
     return k_line, d_line
 
 
-def calc_adx_aligned(candles, period=14):
+def calc_dmi_adx_aligned(candles, period=14):
+    """
+    Retounen (adx_out, plus_di_out, minus_di_out) aliyen ak chak bouji.
+    """
     n = len(candles)
     adx_out = [None] * n
+    plus_di_out = [None] * n
+    minus_di_out = [None] * n
     if n <= period * 2:
-        return adx_out
+        return adx_out, plus_di_out, minus_di_out
 
     tr_list = []
     plus_dm_list = []
@@ -399,24 +403,31 @@ def calc_adx_aligned(candles, period=14):
     dx_vals = []
     dx_indices = []
 
-    def calc_dx(tr_v, p_v, m_v):
+    def calc_di_and_dx(tr_v, p_v, m_v):
         if tr_v <= 1e-12:
-            return 0.0
+            return 0.0, 0.0, 0.0
         p_di = 100.0 * (p_v / tr_v)
         m_di = 100.0 * (m_v / tr_v)
         di_sum = p_di + m_di
         if di_sum <= 1e-12:
-            return 0.0
-        return 100.0 * abs(p_di - m_di) / di_sum
+            return p_di, m_di, 0.0
+        dx = 100.0 * abs(p_di - m_di) / di_sum
+        return p_di, m_di, dx
 
-    dx_vals.append(calc_dx(sm_tr, sm_plus, sm_minus))
+    p0, m0, dx0 = calc_di_and_dx(sm_tr, sm_plus, sm_minus)
+    plus_di_out[period] = p0
+    minus_di_out[period] = m0
+    dx_vals.append(dx0)
     dx_indices.append(period)
 
     for i in range(period, len(tr_list)):
         sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
         sm_plus = sm_plus - (sm_plus / period) + plus_dm_list[i]
         sm_minus = sm_minus - (sm_minus / period) + minus_dm_list[i]
-        dx_vals.append(calc_dx(sm_tr, sm_plus, sm_minus))
+        p_i, m_i, dx_i = calc_di_and_dx(sm_tr, sm_plus, sm_minus)
+        plus_di_out[i + 1] = p_i
+        minus_di_out[i + 1] = m_i
+        dx_vals.append(dx_i)
         dx_indices.append(i + 1)
 
     if len(dx_vals) >= period:
@@ -426,11 +437,151 @@ def calc_adx_aligned(candles, period=14):
             adx_val = ((adx_val * (period - 1)) + dx_vals[pos]) / period
             adx_out[dx_indices[pos]] = adx_val
 
-    return adx_out
+    return adx_out, plus_di_out, minus_di_out
 
 
 # =====================================================
-# 3. EVALYASYON 6 ENDIKATÈ YO + KOREKSYON DOUS KI PA BLOKE
+# 3. 3 VERIFIKASYON YO + VRE % WIN ISTORIK (PA GEN FO)
+# =====================================================
+def has_trend_exhaustion(window, direction):
+    """
+    Trend exhaustion:
+    - CALL: evite lè pri a deja fè yon gwo mouvman monte sou dènye 4 bouji yo.
+    - PUT: evite lè pri a deja fè yon gwo mouvman desann sou dènye 4 bouji yo.
+    """
+    if len(window) < 5:
+        return False
+    recent = window[-4:]
+    move_4 = recent[-1]["close"] - recent[0]["open"]
+    avg_range = sum(max(c["high"] - c["low"], 1e-12) for c in window[-14:]) / min(14, len(window))
+
+    if direction == "CALL":
+        return move_4 > (avg_range * 2.6)
+    if direction == "PUT":
+        return move_4 < -(avg_range * 2.6)
+    return False
+
+
+def has_candle_confirmation(prev_closed, direction):
+    """
+    Candle confirmation: verifye dènye bouji fèmen an (prev_closed) pa kontredi sans siyal la.
+    """
+    c_open = prev_closed["open"]
+    c_close = prev_closed["close"]
+    c_high = prev_closed["high"]
+    c_low = prev_closed["low"]
+    total_range = max(c_high - c_low, 1e-12)
+    body = abs(c_close - c_open)
+    upper_wick = max(0.0, c_high - max(c_open, c_close))
+    lower_wick = max(0.0, min(c_open, c_close) - c_low)
+
+    if direction == "CALL":
+        # Pa aksepte gwo rejè anwo ki plis pase 55% range bouji a
+        if (upper_wick / total_range) > 0.55 and body < (total_range * 0.25):
+            return False
+        return True
+
+    if direction == "PUT":
+        # Pa aksepte gwo rejè anba ki plis pase 55% range bouji a
+        if (lower_wick / total_range) > 0.55 and body < (total_range * 0.25):
+            return False
+        return True
+
+    return False
+
+
+def has_reversal_pressure(prev_closed, bar, plus_di, minus_di, direction):
+    """
+    Reversal protection: si gen gwo presyon opoze nan dènye bouji a / bouji live la, bloke siyal la.
+    """
+    c_open = prev_closed["open"]
+    c_close = prev_closed["close"]
+    c_range = max(prev_closed["high"] - prev_closed["low"], 1e-12)
+    body = abs(c_close - c_open)
+    strong_body = (body / c_range) >= 0.65
+
+    if direction == "CALL":
+        bearish_impulse = (c_close < c_open) and strong_body
+        dmi_bearish = (minus_di is not None and plus_di is not None and minus_di > plus_di + 6.0)
+        live_sharp_drop = bar["close"] < prev_closed["low"]
+        return bearish_impulse or dmi_bearish or live_sharp_drop
+
+    if direction == "PUT":
+        bullish_impulse = (c_close > c_open) and strong_body
+        dmi_bullish = (plus_di is not None and minus_di is not None and plus_di > minus_di + 6.0)
+        live_sharp_jump = bar["close"] > prev_closed["high"]
+        return bullish_impulse or dmi_bullish or live_sharp_jump
+
+    return False
+
+
+def compute_real_historical_win_rate(candles, direction, adx_val):
+    """
+    Kalkile vrè pousantaj win apati bouji istorik ki deja fèmen nan `candles`
+    pou 1 bouji 60s swivan (next candle).
+    Retounen (win_pct_or_none, sample_count).
+    """
+    if not candles or len(candles) < MIN_CANDLES + 2:
+        return None, 0
+
+    closed = candles[:-1]
+    n = len(closed)
+    if n < MIN_CANDLES + 1:
+        return None, 0
+
+    closes = [c["close"] for c in closed]
+    ema9 = calc_ema_aligned(closes, 9)
+    ema21 = calc_ema_aligned(closes, 21)
+    adx_arr, pdi_arr, mdi_arr = calc_dmi_adx_aligned(closed, 14)
+
+    wins = 0
+    total = 0
+
+    # Evalye pwen istorik kote gen pwochen bouji (i + 1) pou tcheke rezilta reyèl la
+    for i in range(25, n - 1):
+        if any(
+            x is None for x in (
+                ema9[i], ema21[i], adx_arr[i], pdi_arr[i], mdi_arr[i]
+            )
+        ):
+            continue
+        if adx_arr[i] < MIN_ADX:
+            continue
+
+        if direction == "CALL":
+            cond = (
+                ema9[i] > ema21[i]
+                and pdi_arr[i] >= mdi_arr[i]
+                and abs(adx_arr[i] - adx_val) <= 12.0
+            )
+            if cond:
+                total += 1
+                next_bar = closed[i + 1]
+                # Referans antre se close bouji i; si next_bar close pi wo, se WIN
+                if next_bar["close"] > closed[i]["close"]:
+                    wins += 1
+
+        elif direction == "PUT":
+            cond = (
+                ema9[i] < ema21[i]
+                and mdi_arr[i] >= pdi_arr[i]
+                and abs(adx_arr[i] - adx_val) <= 12.0
+            )
+            if cond:
+                total += 1
+                next_bar = closed[i + 1]
+                if next_bar["close"] < closed[i]["close"]:
+                    wins += 1
+
+    if total < MIN_HIST_SAMPLES:
+        return None, total
+
+    win_pct = int(round((wins / total) * 100.0))
+    return win_pct, total
+
+
+# =====================================================
+# 4. EVALYASYON 6 ENDIKATÈ YO + 3 VERIFIKASYON + VRE % WIN
 # =====================================================
 def evaluate_six_indicators(candles, require_live_alignment=False):
     if len(candles) < MIN_CANDLES:
@@ -444,19 +595,18 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
 
     ema9 = calc_ema_aligned(closes, 9)
     ema21 = calc_ema_aligned(closes, 21)
-    ema50 = calc_ema_aligned(closes, 50)
     rsi14 = calc_rsi_aligned(closes, 14)
     macd_line, signal_line, hist_line = calc_macd_aligned(closes, 12, 26, 9)
     bb_upper, bb_mid, bb_lower = calc_bollinger_aligned(closes, 20, 2.0)
     stoch_k, stoch_d = calc_stochastic_aligned(window, 14, 3, 3)
-    adx14 = calc_adx_aligned(window, 14)
+    adx14, plus_di14, minus_di14 = calc_dmi_adx_aligned(window, 14)
 
     if any(
         x is None for x in (
-            ema9[-1], ema21[-1], ema50[-1], rsi14[-1],
+            ema9[-1], ema21[-1], rsi14[-1],
             macd_line[-1], signal_line[-1], hist_line[-1],
             bb_upper[-1], bb_mid[-1], bb_lower[-1],
-            stoch_k[-1], stoch_d[-1], adx14[-1]
+            stoch_k[-1], stoch_d[-1], adx14[-1], plus_di14[-1], minus_di14[-1]
         )
     ):
         return None, "indicators unavailable"
@@ -486,9 +636,9 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
 
     # 3. RSI (14) (2 pwen)
     rsi_val = rsi14[-1]
-    if 50.0 < rsi_val <= 69.0:
+    if 50.0 < rsi_val <= 70.0:
         score_call += 2
-    elif 31.0 <= rsi_val < 50.0:
+    elif 30.0 <= rsi_val < 50.0:
         score_put += 2
 
     # 4. Bollinger Bands (20, 2) (2 pwen)
@@ -504,95 +654,118 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
     else:
         bb_state = "Milieu bas"
 
-    if price > bb_mid[-1] and bb_pos <= 0.80:
+    if price > bb_mid[-1] and bb_pos <= 0.82:
         score_call += 2
-    elif price < bb_mid[-1] and bb_pos >= 0.20:
+    elif price < bb_mid[-1] and bb_pos >= 0.18:
         score_put += 2
 
     # 5. Stochastique (14, 3, 3) (2 pwen)
     sk = stoch_k[-1]
     sd = stoch_d[-1]
-    if sk > sd and 21.5 <= sk <= 78.5:
+    if sk > sd and 20.0 <= sk <= 80.0:
         score_call += 2
-    elif sk < sd and 21.5 <= sk <= 78.5:
+    elif sk < sd and 20.0 <= sk <= 80.0:
         score_put += 2
 
-    # 6. ADX (14) (2 pwen)
+    # 6. ADX (14) + Direksyon +DI / -DI (2 pwen)
     adx_val = adx14[-1]
-    if adx_val >= MIN_ADX:
-        if ema9[-1] > ema21[-1]:
-            score_call += 2
-        elif ema9[-1] < ema21[-1]:
-            score_put += 2
+    pdi_val = plus_di14[-1]
+    mdi_val = minus_di14[-1]
 
-    prev_bearish = prev_closed["close"] < prev_closed["open"]
-    prev_bullish = prev_closed["close"] > prev_closed["open"]
+    if pdi_val > mdi_val + 2.0:
+        dmi_dir = "Monte (+DI > -DI)"
+    elif mdi_val > pdi_val + 2.0:
+        dmi_dir = "Desann (-DI > +DI)"
+    else:
+        dmi_dir = "Egal / Kontra"
+
+    if adx_val >= MIN_ADX:
+        if pdi_val >= mdi_val:
+            score_call += 2
+        if mdi_val >= pdi_val:
+            score_put += 2
 
     diag = (
         f"CALL={score_call} PUT={score_put} ADX={adx_val:.2f} "
-        f"RSI={rsi_val:.2f} STOCH={sk:.2f} MACD={macd_state} BBPOS={bb_pos:.2f}"
+        f"(+DI={pdi_val:.1f}/-DI={mdi_val:.1f}) RSI={rsi_val:.2f} STOCH={sk:.2f}"
     )
 
     if adx_val < MIN_ADX:
         return None, f"{diag} adx_below_{MIN_ADX:.1f}"
 
-    adx_bonus = min(4.0, max(0.0, (adx_val - MIN_ADX) * 0.25))
-    score_bonus = min(4.0, max(0.0, (abs(score_call - score_put) - 4) * 0.5))
-    win_prob = int(round(max(80.0, min(90.0, 80.0 + adx_bonus + score_bonus))))
-
-    summary_lines = (
-        f"• RSI (14): {rsi_val:.2f} | MACD: {macd_state}\n"
-        f"• Bollinger: {bb_state} | EMA 9/21: {ema_state}\n"
-        f"• Stoch %K: {sk:.2f} | ADX: {adx_val:.2f}"
-    )
-
-    if score_call >= 8 and score_call > score_put and win_prob >= MIN_CONFIDENCE:
+    # Verifye CALL
+    if score_call >= 8 and score_call > score_put:
         if (
             ema_state != "Haussier"
-            or macd_state != "Haussier"
-            or sk > 78.5
-            or bb_pos > 0.80
-            or (adx_val > MAX_ADX_COUNTER and price < ema50[-1])
-            or (prev_bearish and bar["close"] < prev_closed["close"])
+            or mdi_val > pdi_val + 4.0
+            or sk > 80.0
+            or bb_pos > 0.84
+            or has_trend_exhaustion(window, "CALL")
+            or not has_candle_confirmation(prev_closed, "CALL")
+            or has_reversal_pressure(prev_closed, bar, pdi_val, mdi_val, "CALL")
             or (require_live_alignment and bar["close"] < bar["open"] - 1e-12)
         ):
-            return None, f"{diag} call_filtered"
+            return None, f"{diag} call_guard_blocked"
+
+        win_pct, samples = compute_real_historical_win_rate(candles, "CALL", adx_val)
+        win_display = f"{win_pct}% ({samples} trades)" if win_pct is not None else f"N/A ({samples}/{MIN_HIST_SAMPLES} trades)"
+        status_label = f"Istorik {win_pct}%" if win_pct is not None else "Done istorik ensifizan"
+
+        summary_lines = (
+            f"• RSI (14): {rsi_val:.2f} | MACD: {macd_state}\n"
+            f"• Bollinger: {bb_state} | EMA 9/21: {ema_state}\n"
+            f"• Stoch %K: {sk:.2f} | ADX: {adx_val:.2f} ({dmi_dir})"
+        )
+
         return {
             "direction": "CALL",
             "score_call": score_call,
             "score_put": score_put,
-            "win_prob": win_prob,
+            "win_display": win_display,
             "adx": adx_val,
-            "confidence": "🟢 TRÈ SOLID",
+            "confidence": status_label,
             "indicators_summary": summary_lines,
             "ref_quote": price,
             "candle_time": bar["time"]
-        }, f"{diag} CALL_SIGNAL conf={win_prob}%"
+        }, f"{diag} CALL_SIGNAL hist={win_display}"
 
-    if score_put >= 8 and score_put > score_call and win_prob >= MIN_CONFIDENCE:
+    # Verifye PUT
+    if score_put >= 8 and score_put > score_call:
         if (
             ema_state != "Baissier"
-            or macd_state != "Baissier"
-            or sk < 21.5
-            or bb_pos < 0.20
-            or (adx_val > MAX_ADX_COUNTER and price > ema50[-1])
-            or (prev_bullish and bar["close"] > prev_closed["close"])
+            or pdi_val > mdi_val + 4.0
+            or sk < 20.0
+            or bb_pos < 0.16
+            or has_trend_exhaustion(window, "PUT")
+            or not has_candle_confirmation(prev_closed, "PUT")
+            or has_reversal_pressure(prev_closed, bar, pdi_val, mdi_val, "PUT")
             or (require_live_alignment and bar["close"] > bar["open"] + 1e-12)
         ):
-            return None, f"{diag} put_filtered"
+            return None, f"{diag} put_guard_blocked"
+
+        win_pct, samples = compute_real_historical_win_rate(candles, "PUT", adx_val)
+        win_display = f"{win_pct}% ({samples} trades)" if win_pct is not None else f"N/A ({samples}/{MIN_HIST_SAMPLES} trades)"
+        status_label = f"Istorik {win_pct}%" if win_pct is not None else "Done istorik ensifizan"
+
+        summary_lines = (
+            f"• RSI (14): {rsi_val:.2f} | MACD: {macd_state}\n"
+            f"• Bollinger: {bb_state} | EMA 9/21: {ema_state}\n"
+            f"• Stoch %K: {sk:.2f} | ADX: {adx_val:.2f} ({dmi_dir})"
+        )
+
         return {
             "direction": "PUT",
             "score_call": score_call,
             "score_put": score_put,
-            "win_prob": win_prob,
+            "win_display": win_display,
             "adx": adx_val,
-            "confidence": "🟢 TRÈ SOLID",
+            "confidence": status_label,
             "indicators_summary": summary_lines,
             "ref_quote": price,
             "candle_time": bar["time"]
-        }, f"{diag} PUT_SIGNAL conf={win_prob}%"
+        }, f"{diag} PUT_SIGNAL hist={win_display}"
 
-    return None, f"{diag} no_strong_clean_setup"
+    return None, f"{diag} no_qualifying_setup"
 
 
 def build_live_window(symbol, histories, current_bar):
@@ -615,7 +788,7 @@ def build_live_window(symbol, histories, current_bar):
 def score_setup_quality(candles):
     sig, _ = evaluate_six_indicators(candles, require_live_alignment=False)
     if sig is not None:
-        return round(100.0 + float(sig["win_prob"]), 2)
+        return round(120.0 + float(sig["adx"]), 2)
 
     if len(candles) < MIN_CANDLES:
         return 0.0
@@ -624,7 +797,7 @@ def score_setup_quality(candles):
     closes = [c["close"] for c in window]
     ema9 = calc_ema_aligned(closes, 9)
     ema21 = calc_ema_aligned(closes, 21)
-    adx14 = calc_adx_aligned(window, 14)
+    adx14, _, _ = calc_dmi_adx_aligned(window, 14)
 
     quality = 0.0
     if ema9[-1] is not None and ema21[-1] is not None:
@@ -637,7 +810,7 @@ def score_setup_quality(candles):
 
 
 # =====================================================
-# 4. FORMAT MESAJ TELEGRAM SENP & VERIFIKASYON OTCHARTS 60S
+# 5. FORMAT MESAJ TELEGRAM SENP & VERIFIKASYON OTCHARTS 60S
 # =====================================================
 def format_signal_message(pair, payout, sent_time_str, entry_time_str, sec_left, signal_data, entry_quote=None):
     emoji = "🟢" if signal_data["direction"] == "CALL" else "🔴"
@@ -645,12 +818,12 @@ def format_signal_message(pair, payout, sent_time_str, entry_time_str, sec_left,
     return (
         f"🤖 {VERSION}\n\n"
         f"{emoji} {signal_data['direction']} | {pair} (OTCharts {payout:.0f}%)\n"
-        f"📊 Confiance: {signal_data['win_prob']}% | SCORE CALL: {signal_data['score_call']} vs SCORE PUT: {signal_data['score_put']}\n"
+        f"📊 Win Istorik: {signal_data['win_display']} | SCORE CALL: {signal_data['score_call']} vs SCORE PUT: {signal_data['score_put']}\n"
         f"🎯 Kot: {quote_str}\n"
         f"🕒 Voye a: {sent_time_str} ({sec_left}s anvan fèmti)\n"
         f"⏭️ Antre Next Candle: {entry_time_str} (Exp: 60s | UTC-5)\n"
         f"{signal_data['indicators_summary']}\n"
-        f"🛡️ Konfyans: {signal_data['confidence']}"
+        f"📌 Estati: {signal_data['confidence']}"
     )
 
 
@@ -916,7 +1089,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                                 "payout": payout,
                                 "bar_time": current["time"],
                                 "direction": signal_data["direction"],
-                                "win_prob": signal_data["win_prob"],
+                                "win_display": signal_data["win_display"],
                                 "entry_ts": entry_ts,
                                 "entry_time_str": entry_time_str,
                                 "pre_alert_sent": False
@@ -924,7 +1097,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                             send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, now)
                             locked_order["pre_alert_sent"] = True
                             log(
-                                f"{symbol}: LOCKED & PRE-ALERTED ({signal_data['direction']}, {signal_data['win_prob']}%) "
+                                f"{symbol}: LOCKED & PRE-ALERTED ({signal_data['direction']}, {signal_data['win_display']}) "
                                 f"-> waiting 2s pre-close | {diag}"
                             )
 
