@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (CLEAN M1 60s, BALANCED GUARD, >=92% PAYOUT, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (CLEAN M1 60s, WIN/LOSS ALERT, BALANCED GUARD, >=92% PAYOUT, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -28,6 +28,7 @@ MAX_STREAM_PAIRS = 4      # Siveye 4 pè (A, B, C, D) sou /v1/stream
 
 MIN_CONFIDENCE = 80.0     # Konfyans pwòp e solid (>= 80%)
 MIN_ADX = 21.5            # Filtè fòs tandans sou M1 OTC
+MAX_ADX_COUNTER = 42.0    # Evite kouri dèyè ti rebondisman lè gwo mouvman opoze a twò agresif
 
 CANDLE_LIMIT = 100
 MIN_CANDLES = 55
@@ -84,7 +85,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/5.7",
+            "User-Agent": "RomarioProM1/5.8",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -443,6 +444,7 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
 
     ema9 = calc_ema_aligned(closes, 9)
     ema21 = calc_ema_aligned(closes, 21)
+    ema50 = calc_ema_aligned(closes, 50)
     rsi14 = calc_rsi_aligned(closes, 14)
     macd_line, signal_line, hist_line = calc_macd_aligned(closes, 12, 26, 9)
     bb_upper, bb_mid, bb_lower = calc_bollinger_aligned(closes, 20, 2.0)
@@ -451,7 +453,7 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
 
     if any(
         x is None for x in (
-            ema9[-1], ema21[-1], rsi14[-1],
+            ema9[-1], ema21[-1], ema50[-1], rsi14[-1],
             macd_line[-1], signal_line[-1], hist_line[-1],
             bb_upper[-1], bb_mid[-1], bb_lower[-1],
             stoch_k[-1], stoch_d[-1], adx14[-1]
@@ -525,8 +527,6 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
 
     prev_bearish = prev_closed["close"] < prev_closed["open"]
     prev_bullish = prev_closed["close"] > prev_closed["open"]
-    live_bearish = bar["close"] < bar["open"]
-    live_bullish = bar["close"] > bar["open"]
 
     diag = (
         f"CALL={score_call} PUT={score_put} ADX={adx_val:.2f} "
@@ -552,7 +552,8 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
             or macd_state != "Haussier"
             or sk > 78.5
             or bb_pos > 0.80
-            or (prev_bearish and live_bearish)
+            or (adx_val > MAX_ADX_COUNTER and price < ema50[-1])
+            or (prev_bearish and bar["close"] < prev_closed["close"])
             or (require_live_alignment and bar["close"] < bar["open"] - 1e-12)
         ):
             return None, f"{diag} call_filtered"
@@ -574,7 +575,8 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
             or macd_state != "Baissier"
             or sk < 21.5
             or bb_pos < 0.20
-            or (prev_bullish and live_bullish)
+            or (adx_val > MAX_ADX_COUNTER and price > ema50[-1])
+            or (prev_bullish and bar["close"] > prev_closed["close"])
             or (require_live_alignment and bar["close"] > bar["open"] + 1e-12)
         ):
             return None, f"{diag} put_filtered"
@@ -658,7 +660,12 @@ def handle_otcharts_60s_result(pair, payout, is_win, entry_quote, exit_quote, se
             f"✅ REZILTA (OTCharts 60s): WIN | {pair} (+{payout:.0f}%)\n"
             f"Kot: {format_price(entry_quote)} -> {format_price(exit_quote)}"
         )
-        send_fn(msg)
+    else:
+        msg = (
+            f"❌ REZILTA (OTCharts 60s): LOSS | {pair}\n"
+            f"Kot: {format_price(entry_quote)} -> {format_price(exit_quote)}"
+        )
+    send_fn(msg)
 
 
 def get_eligible_symbols():
