@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (REAL HIST WIN%, +DI/-DI, EXHAUSTION/CANDLE/REVERSAL GUARD)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (SMART PAIR PICKER, REAL WIN%, LESS CANCELS, >=92% PAYOUT, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -24,10 +24,11 @@ CONFIRM_WINDOW_MAX = 2    # Verifikasyon nan dènye 2 segonn anvan fèmti bouji 
 CONFIRM_WINDOW_MIN = 2    # Omwen 2s anvan fèmti bouji a
 MAX_SIGNALS_PER_RUN = 1   # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
-MAX_STREAM_PAIRS = 4      # Siveye 4 pè (A, B, C, D) sou /v1/stream
+MAX_STREAM_PAIRS = 4      # Siveye 4 pi bon pè yo sou /v1/stream
 
-MIN_ADX = 20.0            # Filtè fòs tandans sou M1 OTC (balanse pou pa bloke)
+MIN_ADX = 20.0            # Filtè fòs tandans sou M1 OTC
 MIN_HIST_SAMPLES = 8      # Kantite minimòm ka istorik pou kalkile vrè % win reyèl
+MIN_REAL_WIN_PCT = 58     # Evite siyal ki gen % win istorik fèb (< 58%) lè gen ase done
 
 CANDLE_LIMIT = 100
 MIN_CANDLES = 55
@@ -84,7 +85,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.1",
+            "User-Agent": "RomarioProM1/6.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -441,7 +442,7 @@ def calc_dmi_adx_aligned(candles, period=14):
 
 
 # =====================================================
-# 3. 3 VERIFIKASYON YO + VRE % WIN ISTORIK (PA GEN FO)
+# 3. 3 VERIFIKASYON YO + VRE % WIN ISTORIK + CHWAZI PI BON MACHE
 # =====================================================
 def has_trend_exhaustion(window, direction):
     """
@@ -476,13 +477,11 @@ def has_candle_confirmation(prev_closed, direction):
     lower_wick = max(0.0, min(c_open, c_close) - c_low)
 
     if direction == "CALL":
-        # Pa aksepte gwo rejè anwo ki plis pase 55% range bouji a
         if (upper_wick / total_range) > 0.55 and body < (total_range * 0.25):
             return False
         return True
 
     if direction == "PUT":
-        # Pa aksepte gwo rejè anba ki plis pase 55% range bouji a
         if (lower_wick / total_range) > 0.55 and body < (total_range * 0.25):
             return False
         return True
@@ -537,7 +536,6 @@ def compute_real_historical_win_rate(candles, direction, adx_val):
     wins = 0
     total = 0
 
-    # Evalye pwen istorik kote gen pwochen bouji (i + 1) pou tcheke rezilta reyèl la
     for i in range(25, n - 1):
         if any(
             x is None for x in (
@@ -557,7 +555,6 @@ def compute_real_historical_win_rate(candles, direction, adx_val):
             if cond:
                 total += 1
                 next_bar = closed[i + 1]
-                # Referans antre se close bouji i; si next_bar close pi wo, se WIN
                 if next_bar["close"] > closed[i]["close"]:
                     wins += 1
 
@@ -583,7 +580,7 @@ def compute_real_historical_win_rate(candles, direction, adx_val):
 # =====================================================
 # 4. EVALYASYON 6 ENDIKATÈ YO + 3 VERIFIKASYON + VRE % WIN
 # =====================================================
-def evaluate_six_indicators(candles, require_live_alignment=False):
+def evaluate_six_indicators(candles, require_live_alignment=False, strict_final_check=False):
     if len(candles) < MIN_CANDLES:
         return None, "not enough candles"
 
@@ -687,7 +684,7 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
 
     diag = (
         f"CALL={score_call} PUT={score_put} ADX={adx_val:.2f} "
-        f"(+DI={pdi_val:.1f}/-DI={mdi_val:.1f}) RSI={rsi_val:.2f} STOCH={sk:.2f}"
+        f"(+DI={pdi_val:.1f}/-DI={mdi_val:.1f}) RSI={rsi_val:.2f} STOCH={sk:.2f} MACD={macd_state}"
     )
 
     if adx_val < MIN_ADX:
@@ -697,17 +694,21 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
     if score_call >= 8 and score_call > score_put:
         if (
             ema_state != "Haussier"
+            or macd_state == "Baissier"
             or mdi_val > pdi_val + 4.0
-            or sk > 80.0
+            or sk > 78.5
             or bb_pos > 0.84
             or has_trend_exhaustion(window, "CALL")
             or not has_candle_confirmation(prev_closed, "CALL")
             or has_reversal_pressure(prev_closed, bar, pdi_val, mdi_val, "CALL")
-            or (require_live_alignment and bar["close"] < bar["open"] - 1e-12)
+            or (require_live_alignment and strict_final_check and bar["close"] < bar["open"] - 1e-12)
         ):
             return None, f"{diag} call_guard_blocked"
 
         win_pct, samples = compute_real_historical_win_rate(candles, "CALL", adx_val)
+        if win_pct is not None and win_pct < MIN_REAL_WIN_PCT:
+            return None, f"{diag} call_low_hist_win_{win_pct}%"
+
         win_display = f"{win_pct}% ({samples} trades)" if win_pct is not None else f"N/A ({samples}/{MIN_HIST_SAMPLES} trades)"
         status_label = f"Istorik {win_pct}%" if win_pct is not None else "Done istorik ensifizan"
 
@@ -721,6 +722,7 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
             "direction": "CALL",
             "score_call": score_call,
             "score_put": score_put,
+            "win_pct": win_pct,
             "win_display": win_display,
             "adx": adx_val,
             "confidence": status_label,
@@ -733,17 +735,21 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
     if score_put >= 8 and score_put > score_call:
         if (
             ema_state != "Baissier"
+            or macd_state == "Haussier"
             or pdi_val > mdi_val + 4.0
-            or sk < 20.0
+            or sk < 21.5
             or bb_pos < 0.16
             or has_trend_exhaustion(window, "PUT")
             or not has_candle_confirmation(prev_closed, "PUT")
             or has_reversal_pressure(prev_closed, bar, pdi_val, mdi_val, "PUT")
-            or (require_live_alignment and bar["close"] > bar["open"] + 1e-12)
+            or (require_live_alignment and strict_final_check and bar["close"] > bar["open"] + 1e-12)
         ):
             return None, f"{diag} put_guard_blocked"
 
         win_pct, samples = compute_real_historical_win_rate(candles, "PUT", adx_val)
+        if win_pct is not None and win_pct < MIN_REAL_WIN_PCT:
+            return None, f"{diag} put_low_hist_win_{win_pct}%"
+
         win_display = f"{win_pct}% ({samples} trades)" if win_pct is not None else f"N/A ({samples}/{MIN_HIST_SAMPLES} trades)"
         status_label = f"Istorik {win_pct}%" if win_pct is not None else "Done istorik ensifizan"
 
@@ -757,6 +763,7 @@ def evaluate_six_indicators(candles, require_live_alignment=False):
             "direction": "PUT",
             "score_call": score_call,
             "score_put": score_put,
+            "win_pct": win_pct,
             "win_display": win_display,
             "adx": adx_val,
             "confidence": status_label,
@@ -786,9 +793,13 @@ def build_live_window(symbol, histories, current_bar):
 
 
 def score_setup_quality(candles):
-    sig, _ = evaluate_six_indicators(candles, require_live_alignment=False)
-    if sig is not None:
-        return round(120.0 + float(sig["adx"]), 2)
+    """
+    Chwazi pi bon mache a dapre kalite setup la, vrè % win istorik li, ak fòs ADX li.
+    """
+    sig_call, _ = evaluate_six_indicators(candles, require_live_alignment=False, strict_final_check=False)
+    if sig_call is not None:
+        win_bonus = float(sig_call["win_pct"]) if sig_call["win_pct"] is not None else 55.0
+        return round(200.0 + win_bonus + min(30.0, float(sig_call["adx"])), 2)
 
     if len(candles) < MIN_CANDLES:
         return 0.0
@@ -797,7 +808,7 @@ def score_setup_quality(candles):
     closes = [c["close"] for c in window]
     ema9 = calc_ema_aligned(closes, 9)
     ema21 = calc_ema_aligned(closes, 21)
-    adx14, _, _ = calc_dmi_adx_aligned(window, 14)
+    adx14, pdi14, mdi14 = calc_dmi_adx_aligned(window, 14)
 
     quality = 0.0
     if ema9[-1] is not None and ema21[-1] is not None:
@@ -805,6 +816,8 @@ def score_setup_quality(candles):
             quality += 25.0
     if adx14[-1] is not None and adx14[-1] >= MIN_ADX:
         quality += min(35.0, adx14[-1])
+    if pdi14[-1] is not None and mdi14[-1] is not None:
+        quality += min(15.0, abs(pdi14[-1] - mdi14[-1]) * 0.5)
 
     return round(quality, 2)
 
@@ -944,7 +957,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     payout_map = {item["symbol"]: item["payout"] for item in monitored}
     params = {"venue": VENUE, "symbol": ",".join(symbols)}
 
-    log(f"Scanning 4 pairs ({', '.join(symbols)}) silently until one pair triggers...")
+    log(f"Scanning 4 best pairs ({', '.join(symbols)}) silently until one pair triggers...")
     response = api_get("/v1/stream", params=params, stream=True)
 
     connected_symbols = set()
@@ -1047,7 +1060,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if bucket > current["time"]:
                 if locked_order is not None and locked_order["symbol"] == symbol and locked_order["bar_time"] == current["time"]:
                     log(f"{symbol}: Locked setup expired at bar close without final confirmation. Releasing lock.")
-                    send_cancelled_pair_alert(symbol, locked_order["direction"], "bouji fèmen san konfimasyon", now)
                     locked_order = None
 
                 clean_bar = {
@@ -1071,14 +1083,18 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left_in_bar = (current["time"] + TIMEFRAME) - feed_time
 
-            # ETAP 1: Siveye 4 pè yo. Lè yon pè fè setup anvan dènye 2s yo, bloke sou li epi avèti w sou Telegram!
+            # ETAP 1: Siveye 4 pi bon pè yo. Lè yon pè fè bon setup anvan dènye 2s yo, bloke sou li epi avèti w sou Telegram!
             if locked_order is None and seconds_left_in_bar > CONFIRM_WINDOW_MAX:
                 last_eval_ts = staged_setups.get(symbol, 0)
                 if now - last_eval_ts >= 3.0:
                     staged_setups[symbol] = now
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
-                        signal_data, diag = evaluate_six_indicators(window, require_live_alignment=False)
+                        signal_data, diag = evaluate_six_indicators(
+                            window,
+                            require_live_alignment=False,
+                            strict_final_check=False
+                        )
                         if signal_data:
                             entry_ts = compute_utc5_entry_timestamp(seconds_left_in_bar)
                             entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
@@ -1109,7 +1125,11 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 current["final_verified"] = True
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
-                    signal_data, diag = evaluate_six_indicators(window, require_live_alignment=True)
+                    signal_data, diag = evaluate_six_indicators(
+                        window,
+                        require_live_alignment=True,
+                        strict_final_check=False
+                    )
                     if signal_data:
                         payout = payout_map.get(symbol, MIN_PAYOUT)
                         entry_ts = compute_utc5_entry_timestamp(seconds_left_in_bar)
@@ -1148,7 +1168,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     else:
                         if locked_order is not None and locked_order["symbol"] == symbol:
                             log(f"{symbol}: Cancelled at 2s check ({diag}). Releasing lock.")
-                            send_cancelled_pair_alert(symbol, locked_order["direction"], "endikatè oswa bouji chanje nan dènye 2s", now)
+                            send_cancelled_pair_alert(symbol, locked_order["direction"], "setup la pa kenbe konfimasyon nan 2s final la", now)
                             locked_order = None
 
     finally:
@@ -1195,7 +1215,7 @@ def main():
 
     active_limit = min(MAX_STREAM_PAIRS, len(ranked))
     top_pairs = ranked[:active_limit]
-    log("Scanning 4 pairs silently: " + ", ".join(f"{x['symbol']}(score={x['setup_score']})" for x in top_pairs))
+    log("Scanning 4 best pairs silently: " + ", ".join(f"{x['symbol']}(score={x['setup_score']})" for x in top_pairs))
 
     current_bars = {}
 
