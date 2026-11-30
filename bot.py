@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (ALIGNED RSI/STOCH/BB LIMITS, WICK >50%, EMA 50 KEY, DOJI LOCK, REAL WIN%)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (CALM COOLDOWN AFTER CANCEL, ALIGNED LIMITS, WICK/EMA50/DOJI, REAL WIN%)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -25,6 +25,8 @@ CONFIRM_WINDOW_MIN = 2    # Omwen 2s anvan fèmti bouji a
 MAX_SIGNALS_PER_RUN = 1   # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
 MAX_STREAM_PAIRS = 4      # Siveye 4 pè (A, B, C, D) sou /v1/stream
+
+CANCEL_COOLDOWN_SEC = 12  # Poz 12s aprè yon anilasyon pou pa voye lòt siyal rapid
 
 MIN_ADX = 19.0            # Filtè fòs tandans balanse pou pa bloke siyal yo
 MIN_HIST_SAMPLES = 8      # Kantite minimòm ka istorik pou kalkile vrè % win reyèl
@@ -85,7 +87,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.7",
+            "User-Agent": "RomarioProM1/6.8",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -227,7 +229,7 @@ def send_cancelled_pair_alert(symbol, direction, reason, now_ts):
         f"🤖 {VERSION} — SIYAL ANILE\n\n"
         f"❌ {symbol} ({direction}) anile nan dènye segonn yo\n"
         f"🕒 Lè: {sent_str} (UTC-5)\n"
-        f"ℹ️ Rezon: {reason} — ap chèche lòt pè..."
+        f"ℹ️ Rezon: {reason} — poz {CANCEL_COOLDOWN_SEC}s pou kalkile pi kalm..."
     )
     send_telegram_fn(msg)
 
@@ -1008,6 +1010,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     signals_sent = 0
     locked_order = None
     staged_setups = {}
+    cancel_cooldown_until = 0.0
     active_trade = None
     event_name = ""
 
@@ -1105,6 +1108,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     log(f"{symbol}: Locked setup expired at bar close without final confirmation. Releasing lock.")
                     send_cancelled_pair_alert(symbol, locked_order["direction"], "bouji fèmen san konfimasyon", now)
                     locked_order = None
+                    cancel_cooldown_until = now + CANCEL_COOLDOWN_SEC
 
                 clean_bar = {
                     "time": current["time"],
@@ -1127,8 +1131,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left_in_bar = (current["time"] + TIMEFRAME) - feed_time
 
-            # ETAP 1: Siveye 4 pè yo. Lè yon pè fè setup anvan dènye 2-3s yo, bloke sou li epi voye pre-mesaj sou Telegram!
-            if locked_order is None and seconds_left_in_bar > CONFIRM_WINDOW_MAX:
+            # ETAP 1: Siveye 4 pè yo. Lè yon pè fè setup anvan dènye 2-3s yo (e nou pa an poz apre anilasyon), bloke sou li epi voye pre-mesaj!
+            if locked_order is None and now >= cancel_cooldown_until and seconds_left_in_bar > CONFIRM_WINDOW_MAX:
                 last_eval_ts = staged_setups.get(symbol, 0)
                 if now - last_eval_ts >= 3.0:
                     staged_setups[symbol] = now
@@ -1162,6 +1166,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             # ETAP 2: Nan dènye 2-3 segonn anvan bouji a fèmen, voye siyal final la pou antre next candle
             if CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
+                if locked_order is None and now < cancel_cooldown_until:
+                    continue
                 current["final_verified"] = True
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
@@ -1203,9 +1209,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                             )
                     else:
                         if locked_order is not None and locked_order["symbol"] == symbol:
-                            log(f"{symbol}: Cancelled at 2-3s check ({diag}). Releasing lock.")
+                            log(f"{symbol}: Cancelled at 2-3s check ({diag}). Cooling down {CANCEL_COOLDOWN_SEC}s.")
                             send_cancelled_pair_alert(symbol, locked_order["direction"], "verifikasyon 2-3s pa pase", now)
                             locked_order = None
+                            cancel_cooldown_until = now + CANCEL_COOLDOWN_SEC
 
     finally:
         response.close()
