@@ -20,8 +20,10 @@ VENUE = "otc"
 TIMEFRAME = 60            # Graf 1 minit (M1)
 EXPIRATION = 60           # Ekspirasyon 60 segonn (1 minit)
 MIN_PAYOUT = 92.0         # Sèlman mache ki gen 92%+ payout sou OTC
-CONFIRM_WINDOW_MAX = 3.5  # Verifikasyon nan dènye 1s–3.5s anvan fèmti bouji a
-CONFIRM_WINDOW_MIN = 1.0  # Fenèt ki laj ase pou l pa janm rate dènye tik la
+PRE_ALERT_MAX = 25.0      # Voye PREPARE sèlman nan dènye 6s–25s bouji a (pa a 59s!)
+PRE_ALERT_MIN = 6.0
+CONFIRM_WINDOW_MAX = 4.0  # Verifikasyon final nan dènye 0s–4s anvan fèmti bouji a
+CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1   # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
 MAX_STREAM_PAIRS = 4      # Siveye 4 pè (A, B, C, D) sou /v1/stream
@@ -37,7 +39,8 @@ MAX_RECONNECTS = 5
 
 TOXIC_CURRENCIES = (
     "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "THB",
-    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR"
+    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "PKR",
+    "BDT", "DZD", "ARS", "COP", "EGP", "KES", "MAD", "PHP", "VND"
 )
 
 API_CONNECT_TIMEOUT = 4
@@ -84,7 +87,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.2",
+            "User-Agent": "RomarioProM1/6.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -492,7 +495,7 @@ def evaluate_six_indicators(candles):
     body = abs(bar["close"] - bar["open"])
     recent_bodies = [abs(c["close"] - c["open"]) for c in window[-11:-1]]
     avg_body = (sum(recent_bodies) / len(recent_bodies)) if recent_bodies else 0.0
-    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.30):
+    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.25):
         return None, "doji_or_weak_candle"
 
     upper_wick = bar["high"] - max(bar["open"], bar["close"])
@@ -573,7 +576,7 @@ def evaluate_six_indicators(candles):
     if score_call >= 8 and score_call > score_put and win_prob >= MIN_CONFIDENCE:
         if (
             not live_bullish
-            or upper_wick > body * 0.9
+            or upper_wick > body * 1.1
             or consec_green > MAX_CONSECUTIVE_CANDLES
             or ema_state != "Haussier"
             or rsi_val > 68.0
@@ -595,7 +598,7 @@ def evaluate_six_indicators(candles):
     if score_put >= 8 and score_put > score_call and win_prob >= MIN_CONFIDENCE:
         if (
             not live_bearish
-            or lower_wick > body * 0.9
+            or lower_wick > body * 1.1
             or consec_red > MAX_CONSECUTIVE_CANDLES
             or ema_state != "Baissier"
             or rsi_val < 32.0
@@ -804,6 +807,41 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     active_trade = None
     event_name = ""
 
+    def emit_final_signal(sym, bar_time, quote_price, sec_left, signal_data, real_wr_info):
+        nonlocal signals_sent, active_trade, locked_order
+        payout = payout_map.get(sym, MIN_PAYOUT)
+        entry_ts = compute_utc5_entry_timestamp(bar_time)
+        entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
+
+        if locked_order is None or not locked_order.get("pre_alert_sent"):
+            send_pre_signal_pair_alert(sym, payout, entry_time_str, max(1, int(round(sec_left))))
+            time.sleep(0.3)
+
+        msg = format_signal_message(
+            sym,
+            payout,
+            entry_time_str,
+            max(1, int(round(sec_left))),
+            signal_data,
+            real_wr_info,
+            entry_quote=quote_price
+        )
+        if send_telegram_fn(msg):
+            signals_sent += 1
+            active_trade = {
+                "symbol": sym,
+                "payout": payout,
+                "direction": signal_data["direction"],
+                "entry_time": entry_ts,
+                "expiry_time": entry_ts + EXPIRATION,
+                "entry_price": None,
+                "last_price": quote_price
+            }
+            locked_order = None
+            log(f"{sym}: SENT FINAL SIGNAL {signal_data['direction']} -> Next Candle {entry_time_str}")
+            return True
+        return False
+
     try:
         for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
             now = datetime.now(USER_TZ).timestamp()
@@ -901,11 +939,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             current = current_bars[symbol]
 
             if bucket > current["time"]:
-                if locked_order is not None and locked_order["symbol"] == symbol and locked_order["bar_time"] == current["time"]:
-                    log(f"{symbol}: Locked setup expired without final confirmation.")
-                    send_cancelled_pair_alert(symbol, locked_order["direction"])
-                    locked_order = None
-
                 clean_bar = {
                     "time": current["time"],
                     "open": current["open"],
@@ -916,10 +949,26 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 histories.setdefault(symbol, []).append(clean_bar)
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
+                # Si bouji a fèmen san tik nan [0, 4s], verifye bouji ki fèk fèmen an imedyatman
+                if locked_order is not None and locked_order["symbol"] == symbol and locked_order["bar_time"] == clean_bar["time"]:
+                    closed_window = histories[symbol][-CANDLE_LIMIT:]
+                    sig_closed, diag_closed = evaluate_six_indicators(closed_window)
+                    real_wr_info = calc_real_backtest_winrate(histories[symbol][:-1])
+                    _, total_bt, real_wr_bt = real_wr_info
+                    if sig_closed and not (total_bt >= 3 and real_wr_bt < MIN_REAL_WIN_RATE):
+                        if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], 1, sig_closed, real_wr_info):
+                            active_trade["entry_price"] = price
+                    else:
+                        log(f"{symbol}: Cancelled at bar close ({diag_closed}).")
+                        send_cancelled_pair_alert(symbol, locked_order["direction"])
+                        locked_order = None
+
                 current_bars[symbol] = {
                     "time": bucket, "open": price, "high": price, "low": price, "close": price
                 }
                 current = current_bars[symbol]
+                if active_trade is not None:
+                    continue
             else:
                 current["high"] = max(current["high"], price)
                 current["low"] = min(current["low"], price)
@@ -927,8 +976,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left_in_bar = (current["time"] + TIMEFRAME) - feed_time
 
-            # ETAP 1: Pre-avètisman anvan dènye 3.5 segonn yo
-            if locked_order is None and seconds_left_in_bar > CONFIRM_WINDOW_MAX:
+            # ETAP 1: Voye PREPARE sèlman nan dènye 6s–25s bouji a (pa a 59s!)
+            if locked_order is None and PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
                 last_eval_ts = staged_setups.get(symbol, 0)
                 if now - last_eval_ts >= 1.5:
                     staged_setups[symbol] = now
@@ -957,59 +1006,30 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                             }
                             if send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left):
                                 locked_order["pre_alert_sent"] = True
-                            log(f"{symbol}: LOCKED ({signal_data['direction']}) -> {diag}")
+                            log(f"{symbol}: LOCKED ({signal_data['direction']}) at {sec_left}s left -> {diag}")
 
             if locked_order is not None and symbol != locked_order["symbol"]:
                 continue
 
-            # ETAP 2: Konfimasyon final nan dènye 1s–3.5s anvan bouji a fèmen
+            # ETAP 2: Konfimasyon final nan dènye 0s–4s anvan bouji a fèmen
             if CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
-                current["final_verified"] = True
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
                     signal_data, diag = evaluate_six_indicators(window)
                     if signal_data:
                         real_wr_info = calc_real_backtest_winrate(histories.get(symbol, []))
-                        wins, total, real_wr = real_wr_info
-                        if total >= 3 and real_wr < MIN_REAL_WIN_RATE:
+                        _, total_bt, real_wr_bt = real_wr_info
+                        if total_bt >= 3 and real_wr_bt < MIN_REAL_WIN_RATE:
+                            current["final_verified"] = True
                             if locked_order is not None:
                                 send_cancelled_pair_alert(symbol, locked_order["direction"])
                                 locked_order = None
                             continue
 
-                        payout = payout_map.get(symbol, MIN_PAYOUT)
-                        entry_ts = compute_utc5_entry_timestamp(current["time"])
-                        entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
-                        sec_left = max(1, int(round(seconds_left_in_bar)))
-
-                        # Toujou asire pre-mesaj la pati anvan siyal final la
-                        if locked_order is None or not locked_order.get("pre_alert_sent"):
-                            send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left)
-                            time.sleep(0.3)
-
-                        msg = format_signal_message(
-                            symbol,
-                            payout,
-                            entry_time_str,
-                            sec_left,
-                            signal_data,
-                            real_wr_info,
-                            entry_quote=price
-                        )
-                        if send_telegram_fn(msg):
-                            signals_sent += 1
-                            active_trade = {
-                                "symbol": symbol,
-                                "payout": payout,
-                                "direction": signal_data["direction"],
-                                "entry_time": entry_ts,
-                                "expiry_time": entry_ts + EXPIRATION,
-                                "entry_price": None,
-                                "last_price": price
-                            }
-                            locked_order = None
-                            log(f"{symbol}: SENT FINAL SIGNAL {signal_data['direction']} -> Next Candle {entry_time_str}")
-                    else:
+                        current["final_verified"] = True
+                        emit_final_signal(symbol, current["time"], price, seconds_left_in_bar, signal_data, real_wr_info)
+                    elif seconds_left_in_bar <= 1.2:
+                        current["final_verified"] = True
                         if locked_order is not None and locked_order["symbol"] == symbol:
                             log(f"{symbol}: Cancelled at final check ({diag}).")
                             send_cancelled_pair_alert(symbol, locked_order["direction"])
