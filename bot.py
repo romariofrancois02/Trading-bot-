@@ -41,7 +41,7 @@ MAX_RECONNECTS = 5
 # Evite mache ki gen spik brital / mouvman pa pwòp sou 60s
 TOXIC_CURRENCIES = (
     "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "THB",
-    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "MAD", "YER", "CNY"
+    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "MAD", "YER", "CNY", "KES"
 )
 
 API_CONNECT_TIMEOUT = 4
@@ -89,7 +89,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/7.0",
+            "User-Agent": "RomarioProM1/7.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -434,7 +434,7 @@ def calc_dmi_adx_aligned(candles, period=14):
 
 
 # =====================================================
-# 3. RÈG MÈCH (>50%), EMA 50, DOJI LOCK, AK KALKIL REYÈL 40%-100%
+# 3. RÈG MÈCH (>50%), EMA 50, DOJI LOCK, REBOND GUARD & KALKIL REYÈL 40%-100%
 # =====================================================
 def passes_wick_rejection_rule(bar, direction):
     total_range = max(bar["high"] - bar["low"], 1e-12)
@@ -484,7 +484,23 @@ def passes_doji_lock_rule(window, bar):
     return (curr_body / ref_body) >= 0.30
 
 
-def has_trend_exhaustion(window, direction):
+def has_trend_exhaustion_or_bounce_risk(window, bar, direction):
+    """
+    Evite antre lè mouvman an deja fè yon gwo kous rapid oswa lè gen gwo mèch rebondisman sou bouji anvan an.
+    """
+    if len(window) >= 2:
+        prev_bar = window[-2]
+        p_range = max(prev_bar["high"] - prev_bar["low"], 1e-12)
+        p_body_top = max(prev_bar["open"], prev_bar["close"])
+        p_body_bot = min(prev_bar["open"], prev_bar["close"])
+        p_lower_wick = max(0.0, p_body_bot - prev_bar["low"])
+        p_upper_wick = max(0.0, prev_bar["high"] - p_body_top)
+
+        if direction == "PUT" and (p_lower_wick / p_range) > 0.45:
+            return True
+        if direction == "CALL" and (p_upper_wick / p_range) > 0.45:
+            return True
+
     if len(window) < 5:
         return False
     recent = window[-4:]
@@ -492,9 +508,9 @@ def has_trend_exhaustion(window, direction):
     avg_range = sum(max(c["high"] - c["low"], 1e-12) for c in window[-14:]) / min(14, len(window))
 
     if direction == "CALL":
-        return move_4 > (avg_range * 3.0)
+        return move_4 > (avg_range * 2.8)
     if direction == "PUT":
-        return move_4 < -(avg_range * 3.0)
+        return move_4 < -(avg_range * 2.8)
     return False
 
 
@@ -630,36 +646,30 @@ def evaluate_six_indicators(candles):
             return None, f"{direction.lower()}_doji_lock"
         if not passes_wick_rejection_rule(bar, direction):
             return None, f"{direction.lower()}_wick_rejection"
-        if has_trend_exhaustion(window, direction):
-            return None, f"{direction.lower()}_exhaustion"
+        if has_trend_exhaustion_or_bounce_risk(window, bar, direction):
+            return None, f"{direction.lower()}_exhaustion_or_bounce"
 
         passed = 0
         score = 0
 
         if direction == "CALL":
-            # 1. EMA 9/21
             if ema9[-1] > ema21[-1]:
                 passed += 1
                 score += 2
-            # 2. MACD (pa kontre direksyon nèt)
             if macd_line[-1] > signal_line[-1] and hist_line[-1] > 0:
                 passed += 1
                 score += 2
             elif macd_line[-1] >= signal_line[-1]:
                 score += 1
-            # 3. RSI (14)
             if 48.0 <= rsi_val <= 72.0:
                 passed += 1
                 score += 2
-            # 4. Bollinger Bands
             if price > bb_mid[-1] and bb_pos <= 0.86:
                 passed += 1
                 score += 2
-            # 5. Stochastique
             if sk > sd and 22.0 <= sk <= 80.0:
                 passed += 1
                 score += 2
-            # 6. ADX +DI/-DI
             if pdi_val >= mdi_val:
                 passed += 1
                 score += 2
@@ -668,29 +678,23 @@ def evaluate_six_indicators(candles):
                 return None, f"call_weak(score={score},pass={passed})"
 
         elif direction == "PUT":
-            # 1. EMA 9/21
             if ema9[-1] < ema21[-1]:
                 passed += 1
                 score += 2
-            # 2. MACD (pa kontre direksyon nèt)
             if macd_line[-1] < signal_line[-1] and hist_line[-1] < 0:
                 passed += 1
                 score += 2
             elif macd_line[-1] <= signal_line[-1]:
                 score += 1
-            # 3. RSI (14)
             if 28.0 <= rsi_val <= 52.0:
                 passed += 1
                 score += 2
-            # 4. Bollinger Bands
             if price < bb_mid[-1] and bb_pos >= 0.14:
                 passed += 1
                 score += 2
-            # 5. Stochastique
             if sk < sd and 20.0 <= sk <= 78.0:
                 passed += 1
                 score += 2
-            # 6. ADX +DI/-DI
             if mdi_val >= pdi_val:
                 passed += 1
                 score += 2
@@ -1036,7 +1040,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left_in_bar = (current["time"] + TIMEFRAME) - feed_time
 
-            # ETAP 1: Pre-mesaj kout (pè + segonn) lè yon pè fè bon setup anvan dènye 2-3s yo
             if locked_order is None and now >= cancel_cooldown_until and seconds_left_in_bar > CONFIRM_WINDOW_MAX:
                 last_eval_ts = staged_setups.get(symbol, 0)
                 if now - last_eval_ts >= 3.0:
@@ -1063,7 +1066,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if locked_order is not None and symbol != locked_order["symbol"]:
                 continue
 
-            # ETAP 2: Nan dènye 2-3 segonn anvan bouji a fèmen, voye siyal final la pou antre next candle
             if CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
                 if locked_order is None and now < cancel_cooldown_until:
                     continue
