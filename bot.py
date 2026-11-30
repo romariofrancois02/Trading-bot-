@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (STOCH EXTREME GUARD, WICK >50%, EMA 50 KEY, DOJI LOCK, REAL WIN%)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (ALIGNED RSI/STOCH/BB LIMITS, WICK >50%, EMA 50 KEY, DOJI LOCK, REAL WIN%)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -85,7 +85,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.6",
+            "User-Agent": "RomarioProM1/6.7",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -506,15 +506,10 @@ def passes_doji_lock_rule(window, bar):
     return (curr_body / ref_body) >= 0.30
 
 
-def has_trend_exhaustion(window, direction, sk, bb_pos):
+def has_trend_exhaustion(window, direction):
     """
-    Trend exhaustion: evite antre lè mouvman an deja twò pwolonje / twò pre limit ekstrem yo.
+    Trend exhaustion: evite antre lè mouvman an deja fè yon gwo kous rapid sou dènye 4 bouji yo.
     """
-    if direction == "CALL" and (sk > 80.0 or bb_pos > 0.85):
-        return True
-    if direction == "PUT" and (sk < 20.0 or bb_pos < 0.15):
-        return True
-
     if len(window) < 5:
         return False
     recent = window[-4:]
@@ -616,7 +611,7 @@ def compute_real_historical_win_rate(candles, direction, adx_val):
 
 
 # =====================================================
-# 4. EVALYASYON 6 ENDIKATÈ YO + VERIFIKASYON ADISYONÈL
+# 4. EVALYASYON 6 ENDIKATÈ YO + LIMIT ALIYEN RSI / STOCH / BB
 # =====================================================
 def evaluate_six_indicators(candles, enforce_extra_guards=True):
     if len(candles) < MIN_CANDLES:
@@ -670,14 +665,14 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
     else:
         macd_state = "Neutre"
 
-    # 3. RSI (14) (2 pwen)
+    # 3. RSI (14) (2 pwen) — CALL: 48 <= RSI <= 70 | PUT: 30 <= RSI <= 52
     rsi_val = rsi14[-1]
-    if 50.0 < rsi_val <= 72.0:
+    if 48.0 <= rsi_val <= 70.0:
         score_call += 2
-    elif 28.0 <= rsi_val < 50.0:
+    if 30.0 <= rsi_val <= 52.0:
         score_put += 2
 
-    # 4. Bollinger Bands (20, 2) (2 pwen)
+    # 4. Bollinger Bands (20, 2) (2 pwen) — CALL: bb_pos <= 0.85 | PUT: bb_pos >= 0.15
     bb_span = max(bb_upper[-1] - bb_lower[-1], 1e-12)
     bb_pos = (price - bb_lower[-1]) / bb_span
 
@@ -692,15 +687,15 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
 
     if price > bb_mid[-1] and bb_pos <= 0.85:
         score_call += 2
-    elif price < bb_mid[-1] and bb_pos >= 0.15:
+    if price < bb_mid[-1] and bb_pos >= 0.15:
         score_put += 2
 
-    # 5. Stochastique (14, 3, 3) (2 pwen)
+    # 5. Stochastique (14, 3, 3) (2 pwen) — CALL: 25 <= Stoch %K <= 78 | PUT: 22 <= Stoch %K <= 75
     sk = stoch_k[-1]
     sd = stoch_d[-1]
-    if sk > sd and 20.0 <= sk <= 80.0:
+    if sk > sd and 25.0 <= sk <= 78.0:
         score_call += 2
-    elif sk < sd and 20.0 <= sk <= 80.0:
+    if sk < sd and 22.0 <= sk <= 75.0:
         score_put += 2
 
     # 6. ADX (14) + Direksyon +DI / -DI (2 pwen)
@@ -725,7 +720,7 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
 
     diag = (
         f"CALL={score_call} PUT={score_put} ADX={adx_val:.2f} "
-        f"(+DI={pdi_val:.1f}/-DI={mdi_val:.1f}) {ema50_pos} RSI={rsi_val:.2f} STOCH={sk:.2f}"
+        f"(+DI={pdi_val:.1f}/-DI={mdi_val:.1f}) {ema50_pos} RSI={rsi_val:.2f} STOCH={sk:.2f} BB={bb_pos:.2f}"
     )
 
     if adx_val < MIN_ADX:
@@ -738,14 +733,18 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
             return False, f"{direction.lower()}_doji_lock"
         if not passes_wick_rejection_rule(bar, direction):
             return False, f"{direction.lower()}_wick_rejection"
-        if has_trend_exhaustion(window, direction, sk, bb_pos):
+        if has_trend_exhaustion(window, direction):
             return False, f"{direction.lower()}_trend_exhaustion"
         if has_reversal_pressure(prev_closed, pdi_val, mdi_val, direction):
             return False, f"{direction.lower()}_reversal_pressure"
         return True, "guards_ok"
 
-    # Verifye CALL
+    # Verifye CALL: 25 <= Stoch %K <= 78 EPI bb_pos <= 0.85 EPI 48 <= RSI <= 70
     if score_call >= 8 and score_call > score_put:
+        call_limits_ok = (25.0 <= sk <= 78.0) and (bb_pos <= 0.85) and (48.0 <= rsi_val <= 70.0)
+        if enforce_extra_guards and not call_limits_ok:
+            return None, f"{diag} call_limits_block"
+
         if enforce_extra_guards:
             ok_g, g_reason = check_extra_guards("CALL")
             if not ok_g:
@@ -777,8 +776,12 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
             "candle_time": bar["time"]
         }, f"{diag} CALL_SIGNAL hist={win_display}"
 
-    # Verifye PUT
+    # Verifye PUT: 22 <= Stoch %K <= 75 EPI bb_pos >= 0.15 EPI 30 <= RSI <= 52
     if score_put >= 8 and score_put > score_call:
+        put_limits_ok = (22.0 <= sk <= 75.0) and (bb_pos >= 0.15) and (30.0 <= rsi_val <= 52.0)
+        if enforce_extra_guards and not put_limits_ok:
+            return None, f"{diag} put_limits_block"
+
         if enforce_extra_guards:
             ok_g, g_reason = check_extra_guards("PUT")
             if not ok_g:
