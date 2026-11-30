@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (CLEAN MAJORS, EMA5/9/21 STACK, >=92% PAYOUT, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (BALANCED M1 60s, >=92% PAYOUT, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -22,16 +22,16 @@ EXPIRATION = 60           # Ekspirasyon 60 segonn (1 minit)
 MIN_PAYOUT = 92.0         # Sèlman mache ki gen 92%+ payout sou OTC
 PRE_ALERT_MAX = 25.0      # Voye PREPARE sèlman nan dènye 6s–25s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 2.5  # Verifikasyon final nan dènye 0s–2.5s anvan fèmti bouji a
+CONFIRM_WINDOW_MAX = 3.0  # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1   # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
-MAX_STREAM_PAIRS = 4      # Siveye 4 pè (A, B, C, D) sou /v1/stream
+MAX_STREAM_PAIRS = 6      # Siveye 4 pè (A, B, C, D) sou /v1/stream
 
 MIN_CONFIDENCE = 80.0     # Konfyans teknik minimòm (>= 80%)
-MIN_REAL_WIN_RATE = 68.0  # Pousantaj win reyèl minimòm sou istwa bouji pè a
+MIN_REAL_WIN_RATE = 60.0  # Pousantaj win reyèl minimòm sou istwa bouji pè a
 MIN_BACKTEST_TRADES = 4   # Omwen 4 siyal istorik pou valide win rate la
-MIN_ADX = 20.0            # Filtè fòs tandans sou M1 OTC
+MIN_ADX = 16.0            # Filtè fòs tandans balanse pou l ka jwenn siyal
 MAX_CONSECUTIVE_CANDLES = 3  # Evite antre apre 4+ bouji menm koulè (fatig / rebondisman)
 
 CANDLE_LIMIT = 150
@@ -90,7 +90,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.4",
+            "User-Agent": "RomarioProM1/6.5",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -104,7 +104,6 @@ def is_clean_pair(symbol):
     up = symbol.upper()
     if any(code in up for code in TOXIC_CURRENCIES):
         return False
-    # Pou pè forex 6 lèt (egz. EURUSD_otc), aksepte sèlman gwo deviz pwòp yo
     base = up.replace("_OTC", "").replace("-OTC", "").replace("/", "")
     if len(base) == 6 and base.isalpha():
         return base[:3] in MAJOR_CURRENCIES and base[3:] in MAJOR_CURRENCIES
@@ -459,7 +458,7 @@ def calc_adx_aligned(candles, period=14):
 
 
 # =====================================================
-# 4. EVALYASYON 6 ENDIKATÈ YO + FILTÈ TANDANS RAPID (EMA5) + ANTI-SPIKE
+# 4. EVALYASYON 6 ENDIKATÈ YO (BALANSE POU L JWE PWÒP EPI VOYE SIYAL)
 # =====================================================
 def count_consecutive_color(candles, is_green):
     count = 0
@@ -493,11 +492,10 @@ def evaluate_six_indicators(candles):
 
     if any(
         x is None for x in (
-            ema5[-1], ema5[-2], ema9[-1], ema21[-1],
-            rsi14[-1], rsi14[-2],
-            macd_line[-1], signal_line[-1], hist_line[-1], hist_line[-2],
+            ema5[-1], ema9[-1], ema21[-1], rsi14[-1],
+            macd_line[-1], signal_line[-1], hist_line[-1],
             bb_upper[-1], bb_mid[-1], bb_lower[-1],
-            stoch_k[-1], stoch_k[-2], stoch_d[-1],
+            stoch_k[-1], stoch_d[-1],
             adx14[-1], plus_di[-1], minus_di[-1]
         )
     ):
@@ -506,10 +504,9 @@ def evaluate_six_indicators(candles):
     body = abs(bar["close"] - bar["open"])
     recent_bodies = [abs(c["close"] - c["open"]) for c in window[-11:-1]]
     avg_body = (sum(recent_bodies) / len(recent_bodies)) if recent_bodies else 0.0
-    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.25):
+    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.20):
         return None, "doji_or_weak_candle"
-    # Evite antre apre yon gwo bouji spik ki konn remonte/desann brital sou bouji aprè a
-    if avg_body > 0 and body > avg_body * 2.2:
+    if avg_body > 0 and body > avg_body * 2.5:
         return None, "exhaustion_spike_candle"
 
     upper_wick = bar["high"] - max(bar["open"], bar["close"])
@@ -523,21 +520,21 @@ def evaluate_six_indicators(candles):
     score_call = 0
     score_put = 0
 
-    # 1. EMA 5 / 9 / 21 (2 pwen)
-    if ema5[-1] > ema9[-1] > ema21[-1] and price > ema5[-1] and ema5[-1] > ema5[-2]:
+    # 1. EMA 9 / 21 + Pri sou bon bò EMA 9 (2 pwen)
+    if ema9[-1] > ema21[-1] and price > ema9[-1]:
         score_call += 2
         ema_state = "Haussier"
-    elif ema5[-1] < ema9[-1] < ema21[-1] and price < ema5[-1] and ema5[-1] < ema5[-2]:
+    elif ema9[-1] < ema21[-1] and price < ema9[-1]:
         score_put += 2
         ema_state = "Baissier"
     else:
         ema_state = "Neutre"
 
     # 2. MACD (12, 26, 9) (2 pwen)
-    if macd_line[-1] > signal_line[-1] and hist_line[-1] > 0 and hist_line[-1] >= hist_line[-2]:
+    if macd_line[-1] > signal_line[-1] and hist_line[-1] > 0:
         score_call += 2
         macd_state = "Haussier"
-    elif macd_line[-1] < signal_line[-1] and hist_line[-1] < 0 and hist_line[-1] <= hist_line[-2]:
+    elif macd_line[-1] < signal_line[-1] and hist_line[-1] < 0:
         score_put += 2
         macd_state = "Baissier"
     else:
@@ -545,33 +542,33 @@ def evaluate_six_indicators(candles):
 
     # 3. RSI (14) (2 pwen)
     rsi_val = rsi14[-1]
-    if 50.0 < rsi_val <= 66.0 and rsi_val > rsi14[-2]:
+    if 50.0 < rsi_val <= 72.0:
         score_call += 2
-    elif 34.0 <= rsi_val < 50.0 and rsi_val < rsi14[-2]:
+    elif 28.0 <= rsi_val < 50.0:
         score_put += 2
 
     # 4. Bollinger Bands (20, 2) (2 pwen)
     bb_span = max(bb_upper[-1] - bb_lower[-1], 1e-12)
     bb_pos = (price - bb_lower[-1]) / bb_span
-    if price > bb_mid[-1] and bb_pos <= 0.78:
+    if price > bb_mid[-1] and bb_pos <= 0.88:
         score_call += 2
-    elif price < bb_mid[-1] and bb_pos >= 0.22:
+    elif price < bb_mid[-1] and bb_pos >= 0.12:
         score_put += 2
 
     # 5. Stochastique (14, 3, 3) (2 pwen)
     sk = stoch_k[-1]
     sd = stoch_d[-1]
-    if sk > sd and sk > stoch_k[-2] and 24.0 <= sk <= 76.0:
+    if sk > sd and 20.0 <= sk <= 82.0:
         score_call += 2
-    elif sk < sd and sk < stoch_k[-2] and 24.0 <= sk <= 76.0:
+    elif sk < sd and 18.0 <= sk <= 80.0:
         score_put += 2
 
     # 6. ADX (14) + DI+/DI- (2 pwen)
     adx_val = adx14[-1]
     if adx_val >= MIN_ADX:
-        if plus_di[-1] > minus_di[-1] and ema_state == "Haussier":
+        if plus_di[-1] > minus_di[-1]:
             score_call += 2
-        elif minus_di[-1] > plus_di[-1] and ema_state == "Baissier":
+        elif minus_di[-1] > plus_di[-1]:
             score_put += 2
 
     diag = (
@@ -589,12 +586,11 @@ def evaluate_six_indicators(candles):
     if score_call >= 8 and score_call > score_put and win_prob >= MIN_CONFIDENCE:
         if (
             not live_bullish
-            or upper_wick > body * 0.9
+            or upper_wick > body * 1.0
             or consec_green > MAX_CONSECUTIVE_CANDLES
             or ema_state != "Haussier"
-            or rsi_val > 66.0
-            or bb_pos > 0.78
-            or plus_di[-1] <= minus_di[-1]
+            or rsi_val > 72.0
+            or bb_pos > 0.88
         ):
             return None, f"{diag} call_filtered"
         return {
@@ -610,12 +606,11 @@ def evaluate_six_indicators(candles):
     if score_put >= 8 and score_put > score_call and win_prob >= MIN_CONFIDENCE:
         if (
             not live_bearish
-            or lower_wick > body * 0.9
+            or lower_wick > body * 1.0
             or consec_red > MAX_CONSECUTIVE_CANDLES
             or ema_state != "Baissier"
-            or rsi_val < 34.0
-            or bb_pos < 0.22
-            or minus_di[-1] <= plus_di[-1]
+            or rsi_val < 28.0
+            or bb_pos < 0.12
         ):
             return None, f"{diag} put_filtered"
         return {
@@ -1026,7 +1021,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if locked_order is not None and symbol != locked_order["symbol"]:
                 continue
 
-            # ETAP 2: Konfimasyon final nan dènye 0s–2.5s anvan bouji a fèmen
+            # ETAP 2: Konfimasyon final nan dènye 0s–3s anvan bouji a fèmen
             if CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
