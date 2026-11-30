@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (ORIGINAL FLOW + PRE-ALERT + 2-3s ENTRY + WICK/EMA50/DOJI + REAL WIN%)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (STOCH EXTREME GUARD, WICK >50%, EMA 50 KEY, DOJI LOCK, REAL WIN%)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -37,7 +37,7 @@ MAX_RECONNECTS = 5
 # Evite mache ki gen spik brital / mouvman pa pwòp sou 60s
 TOXIC_CURRENCIES = (
     "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "THB",
-    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "MAD", "YER"
+    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "MAD", "YER", "CNY"
 )
 
 API_CONNECT_TIMEOUT = 4
@@ -85,7 +85,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.5",
+            "User-Agent": "RomarioProM1/6.6",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -506,10 +506,15 @@ def passes_doji_lock_rule(window, bar):
     return (curr_body / ref_body) >= 0.30
 
 
-def has_trend_exhaustion(window, direction):
+def has_trend_exhaustion(window, direction, sk, bb_pos):
     """
-    Trend exhaustion: evite antre nan bout yon gwo kous rapid ki deja fini.
+    Trend exhaustion: evite antre lè mouvman an deja twò pwolonje / twò pre limit ekstrem yo.
     """
+    if direction == "CALL" and (sk > 80.0 or bb_pos > 0.85):
+        return True
+    if direction == "PUT" and (sk < 20.0 or bb_pos < 0.15):
+        return True
+
     if len(window) < 5:
         return False
     recent = window[-4:]
@@ -517,9 +522,9 @@ def has_trend_exhaustion(window, direction):
     avg_range = sum(max(c["high"] - c["low"], 1e-12) for c in window[-14:]) / min(14, len(window))
 
     if direction == "CALL":
-        return move_4 > (avg_range * 3.0)
+        return move_4 > (avg_range * 2.8)
     if direction == "PUT":
-        return move_4 < -(avg_range * 3.0)
+        return move_4 < -(avg_range * 2.8)
     return False
 
 
@@ -693,9 +698,9 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
     # 5. Stochastique (14, 3, 3) (2 pwen)
     sk = stoch_k[-1]
     sd = stoch_d[-1]
-    if sk > sd and 18.0 <= sk <= 82.0:
+    if sk > sd and 20.0 <= sk <= 80.0:
         score_call += 2
-    elif sk < sd and 18.0 <= sk <= 82.0:
+    elif sk < sd and 20.0 <= sk <= 80.0:
         score_put += 2
 
     # 6. ADX (14) + Direksyon +DI / -DI (2 pwen)
@@ -720,7 +725,7 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
 
     diag = (
         f"CALL={score_call} PUT={score_put} ADX={adx_val:.2f} "
-        f"(+DI={pdi_val:.1f}/-DI={mdi_val:.1f}) {ema50_pos} RSI={rsi_val:.2f}"
+        f"(+DI={pdi_val:.1f}/-DI={mdi_val:.1f}) {ema50_pos} RSI={rsi_val:.2f} STOCH={sk:.2f}"
     )
 
     if adx_val < MIN_ADX:
@@ -733,7 +738,7 @@ def evaluate_six_indicators(candles, enforce_extra_guards=True):
             return False, f"{direction.lower()}_doji_lock"
         if not passes_wick_rejection_rule(bar, direction):
             return False, f"{direction.lower()}_wick_rejection"
-        if has_trend_exhaustion(window, direction):
+        if has_trend_exhaustion(window, direction, sk, bb_pos):
             return False, f"{direction.lower()}_trend_exhaustion"
         if has_reversal_pressure(prev_closed, pdi_val, mdi_val, direction):
             return False, f"{direction.lower()}_reversal_pressure"
