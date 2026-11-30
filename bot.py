@@ -84,7 +84,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.1",
+            "User-Agent": "RomarioProM1/6.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -209,12 +209,12 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left):
         f"⚡ PREPARE: {symbol} ({payout:.0f}%)\n"
         f"⏳ Siyal final nan ~{sec_left}s ({entry_time_str} UTC-5)"
     )
-    send_telegram_fn(msg)
+    return send_telegram_fn(msg)
 
 
 def send_cancelled_pair_alert(symbol, direction):
     msg = f"❌ ANILE: {symbol} ({direction}) — Pa konfime nan dènye segonn"
-    send_telegram_fn(msg)
+    return send_telegram_fn(msg)
 
 
 def format_signal_message(pair, payout, entry_time_str, sec_left, signal_data, real_wr_info, entry_quote=None):
@@ -930,7 +930,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             # ETAP 1: Pre-avètisman anvan dènye 3.5 segonn yo
             if locked_order is None and seconds_left_in_bar > CONFIRM_WINDOW_MAX:
                 last_eval_ts = staged_setups.get(symbol, 0)
-                if now - last_eval_ts >= 3.0:
+                if now - last_eval_ts >= 1.5:
                     staged_setups[symbol] = now
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
@@ -952,9 +952,11 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                                 "direction": signal_data["direction"],
                                 "win_prob": signal_data["win_prob"],
                                 "entry_ts": entry_ts,
-                                "entry_time_str": entry_time_str
+                                "entry_time_str": entry_time_str,
+                                "pre_alert_sent": False
                             }
-                            send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left)
+                            if send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left):
+                                locked_order["pre_alert_sent"] = True
                             log(f"{symbol}: LOCKED ({signal_data['direction']}) -> {diag}")
 
             if locked_order is not None and symbol != locked_order["symbol"]:
@@ -979,6 +981,11 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         entry_ts = compute_utc5_entry_timestamp(current["time"])
                         entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
                         sec_left = max(1, int(round(seconds_left_in_bar)))
+
+                        # Toujou asire pre-mesaj la pati anvan siyal final la
+                        if locked_order is None or not locked_order.get("pre_alert_sent"):
+                            send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left)
+                            time.sleep(0.3)
 
                         msg = format_signal_message(
                             symbol,
