@@ -26,12 +26,12 @@ CONFIRM_WINDOW_MAX = 3.0  # Verifikasyon final nan dènye 0s–3s anvan fèmti b
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1   # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
-MAX_STREAM_PAIRS = 6      # Siveye 4 pè (A, B, C, D) sou /v1/stream
+MAX_STREAM_PAIRS = 5      # Siveye 4 pè (A, B, C, D) sou /v1/stream
 
 MIN_CONFIDENCE = 80.0     # Konfyans teknik minimòm (>= 80%)
 MIN_REAL_WIN_RATE = 60.0  # Pousantaj win reyèl minimòm sou istwa bouji pè a
 MIN_BACKTEST_TRADES = 4   # Omwen 4 siyal istorik pou valide win rate la
-MIN_ADX = 16.0            # Filtè fòs tandans balanse pou l ka jwenn siyal
+MIN_ADX = 20.0            # Filtè fòs tandans balanse pou l ka jwenn siyal
 MAX_CONSECUTIVE_CANDLES = 3  # Evite antre apre 4+ bouji menm koulè (fatig / rebondisman)
 
 CANDLE_LIMIT = 150
@@ -460,6 +460,21 @@ def calc_adx_aligned(candles, period=14):
 # =====================================================
 # 4. EVALYASYON 6 ENDIKATÈ YO (BALANSE POU L JWE PWÒP EPI VOYE SIYAL)
 # =====================================================
+def is_choppy_market(candles, lookback=6):
+    if len(candles) < lookback + 1:
+        return False
+    dirs = []
+    for c in candles[-lookback - 1:-1]:
+        if c["close"] > c["open"]:
+            dirs.append(1)
+        elif c["close"] < c["open"]:
+            dirs.append(-1)
+    if len(dirs) < 4:
+        return False
+    flips = sum(1 for i in range(1, len(dirs)) if dirs[i] != dirs[i - 1])
+    return flips >= 4
+
+
 def count_consecutive_color(candles, is_green):
     count = 0
     for c in reversed(candles):
@@ -508,6 +523,14 @@ def evaluate_six_indicators(candles):
         return None, "doji_or_weak_candle"
     if avg_body > 0 and body > avg_body * 2.5:
         return None, "exhaustion_spike_candle"
+    if is_choppy_market(window):
+        return None, "choppy_market"
+
+    recent_high = max(c["high"] for c in window[-20:-1])
+    recent_low = min(c["low"] for c in window[-20:-1])
+    range_span = max(recent_high - recent_low, 1e-12)
+    room_up = (recent_high - price) / range_span
+    room_down = (price - recent_low) / range_span
 
     upper_wick = bar["high"] - max(bar["open"], bar["close"])
     lower_wick = min(bar["open"], bar["close"]) - bar["low"]
@@ -591,6 +614,7 @@ def evaluate_six_indicators(candles):
             or ema_state != "Haussier"
             or rsi_val > 72.0
             or bb_pos > 0.88
+            or room_up < 0.25
         ):
             return None, f"{diag} call_filtered"
         return {
@@ -611,6 +635,7 @@ def evaluate_six_indicators(candles):
             or ema_state != "Baissier"
             or rsi_val < 28.0
             or bb_pos < 0.12
+            or room_down < 0.25
         ):
             return None, f"{diag} put_filtered"
         return {
@@ -776,6 +801,9 @@ def download_all_histories(eligible):
                 pass
 
     ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
+    passing = [x for x in ranked if x["setup_score"] > 0.0]
+    if passing:
+        ranked = passing
     return histories, ranked
 
 
