@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (STRONG SIGNALS, SIMPLE TELEGRAM, 40-100% REAL CALC, 2-3s ENTRY, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (6/6 STRICT, PULLBACK ENTRY, VOLATILITY/FLAT FILTER, 2-3s ENTRY, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -28,20 +28,21 @@ MAX_STREAM_PAIRS = 4      # Siveye 4 pè sou /v1/stream
 
 CANCEL_COOLDOWN_SEC = 12  # Poz 12s aprè yon anilasyon pou pa voye lòt siyal rapid
 
-MIN_STRONG_SCORE = 10     # Fòs minimòm pou siyal la konte kòm STRONG (sou 12 pwen max)
-MIN_STRATEGIES_PASS = 5   # Omwen 5 sou 6 estrateji/endikatè ki pase
-MIN_ADX = 17.0            # Balanse pou pa bloke bon mouvman yo
+MIN_STRONG_SCORE = 12     # 6/6 endikatè = 12 pwen (pa gen 5/6)
+MIN_STRATEGIES_PASS = 6   # Egzije 6/6 estrateji pase
+MIN_ADX = 18.0            # Filtè tandans
 MIN_HIST_SAMPLES = 5      # Minimòm ka istorik pou kalkile istwa reyèl
-MIN_REAL_WIN_PCT = 40     # Ranje pousantaj kòmanse a 40% rive 100%
+MIN_REAL_WIN_PCT = 40     # Ranje pousantaj 40% rive 100%
 
 CANDLE_LIMIT = 100
 MIN_CANDLES = 55
 MAX_RECONNECTS = 5
 
-# Evite mache ki gen spik brital / mouvman pa pwòp sou 60s
+# Evite mache ki gen spik brital, mache plat lannwit, oswa pè tankou KES / VIX
 TOXIC_CURRENCIES = (
     "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "THB",
-    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "MAD", "YER", "CNY", "KES"
+    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "MAD", "YER", "CNY",
+    "KES", "VIX"
 )
 
 API_CONNECT_TIMEOUT = 4
@@ -89,7 +90,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/7.1",
+            "User-Agent": "RomarioProM1/7.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -434,8 +435,70 @@ def calc_dmi_adx_aligned(candles, period=14):
 
 
 # =====================================================
-# 3. RÈG MÈCH (>50%), EMA 50, DOJI LOCK, REBOND GUARD & KALKIL REYÈL 40%-100%
+# 3. FILTÈ VOLATILITE, PULLBACK (1M), MÈCH, EMA 50, DOJI LOCK & KALKIL 40%-100%
 # =====================================================
+def is_flat_market(window):
+    """
+    Filtè volatilite: bloke mache plat / ti mouvman lannwit ki pa bay bon konfimasyon 60s.
+    """
+    if len(window) < 16:
+        return True
+
+    recent_20 = window[-20:]
+    avg_price = sum(c["close"] for c in recent_20) / len(recent_20)
+    if avg_price <= 1e-12:
+        return True
+
+    # Relatif range mwayèn sou dènye 14 bouji yo (an pwen/pousantaj pri)
+    rel_ranges = [max(c["high"] - c["low"], 0.0) / avg_price for c in window[-14:]]
+    avg_rel_range = sum(rel_ranges) / len(rel_ranges)
+
+    # Si mouvman mwayèn chak bouji mwens pase 0.012% (0.00012), mache a twò plat
+    if avg_rel_range < 0.00012:
+        return True
+
+    # Verifye tou si dènye 6 bouji yo prèske kole menm pri
+    last_6 = window[-6:]
+    hi_6 = max(c["high"] for c in last_6)
+    lo_6 = min(c["low"] for c in last_6)
+    if ((hi_6 - lo_6) / avg_price) < 0.00025:
+        return True
+
+    return False
+
+
+def passes_pullback_rule(window, ema9_val, ema21_val, direction):
+    """
+    Antre sou Pullback (1m):
+    - CALL: tandans ap monte (EMA 9 > EMA 21) epi dènye bouji ki fèmen an se yon ti bouji WOUJ (close < open),
+      pa twò gwo pou pa kase tandans lan.
+    - PUT: tandans ap desann (EMA 9 < EMA 21) epi dènye bouji ki fèmen an se yon ti bouji VÈT (close > open),
+      pa twò gwo pou pa kase tandans lan.
+    """
+    if len(window) < 12 or ema9_val is None or ema21_val is None:
+        return False
+
+    closed = window[:-1] if len(window) >= 3 else window
+    last_closed = closed[-1]
+    c_open = last_closed["open"]
+    c_close = last_closed["close"]
+    c_body = abs(c_close - c_open)
+
+    avg_body = sum(abs(c["close"] - c["open"]) for c in closed[-10:]) / min(10, len(closed))
+    if avg_body <= 1e-12:
+        return False
+
+    # Dwe yon ti pullback (pa pi gwo pase 1.35x kò mwayèn nan)
+    if c_body > (avg_body * 1.35):
+        return False
+
+    if direction == "CALL":
+        return (ema9_val > ema21_val) and (c_close < c_open)
+    if direction == "PUT":
+        return (ema9_val < ema21_val) and (c_close > c_open)
+    return False
+
+
 def passes_wick_rejection_rule(bar, direction):
     total_range = max(bar["high"] - bar["low"], 1e-12)
     body_top = max(bar["open"], bar["close"])
@@ -482,36 +545,6 @@ def passes_doji_lock_rule(window, bar):
         return True
 
     return (curr_body / ref_body) >= 0.30
-
-
-def has_trend_exhaustion_or_bounce_risk(window, bar, direction):
-    """
-    Evite antre lè mouvman an deja fè yon gwo kous rapid oswa lè gen gwo mèch rebondisman sou bouji anvan an.
-    """
-    if len(window) >= 2:
-        prev_bar = window[-2]
-        p_range = max(prev_bar["high"] - prev_bar["low"], 1e-12)
-        p_body_top = max(prev_bar["open"], prev_bar["close"])
-        p_body_bot = min(prev_bar["open"], prev_bar["close"])
-        p_lower_wick = max(0.0, p_body_bot - prev_bar["low"])
-        p_upper_wick = max(0.0, prev_bar["high"] - p_body_top)
-
-        if direction == "PUT" and (p_lower_wick / p_range) > 0.45:
-            return True
-        if direction == "CALL" and (p_upper_wick / p_range) > 0.45:
-            return True
-
-    if len(window) < 5:
-        return False
-    recent = window[-4:]
-    move_4 = recent[-1]["close"] - recent[0]["open"]
-    avg_range = sum(max(c["high"] - c["low"], 1e-12) for c in window[-14:]) / min(14, len(window))
-
-    if direction == "CALL":
-        return move_4 > (avg_range * 2.8)
-    if direction == "PUT":
-        return move_4 < -(avg_range * 2.8)
-    return False
 
 
 def compute_real_historical_win_rate(candles, direction, adx_val):
@@ -578,12 +611,6 @@ def compute_real_historical_win_rate(candles, direction, adx_val):
 
 
 def calc_real_strength_pct(strategies_passed, total_strategies, score_val, hist_win_pct):
-    """
-    Kalkile yon pousantaj reyèl ant 40% ak 100% (pa o aza) apati:
-    - kantite estrateji ki pase sou 6
-    - nòt fòs setup la (sou 12)
-    - vrè pousantaj istorik la si l disponib
-    """
     strat_ratio = strategies_passed / max(1, total_strategies)
     score_ratio = min(1.0, score_val / 12.0)
 
@@ -592,18 +619,20 @@ def calc_real_strength_pct(strategies_passed, total_strategies, score_val, hist_
     else:
         base_pct = (strat_ratio * 60.0) + (score_ratio * 40.0)
 
-    clamped = int(round(max(40.0, min(100.0, base_pct))))
-    return clamped
+    return int(round(max(40.0, min(100.0, base_pct))))
 
 
 # =====================================================
-# 4. EVALYASYON 6 ESTRATEJI / ENDIKATÈ + RÈG KLE YO
+# 4. EVALYASYON 6/6 ESTRATEJI + PULLBACK + VOLATILITE
 # =====================================================
 def evaluate_six_indicators(candles):
     if len(candles) < MIN_CANDLES:
         return None, "not enough candles"
 
     window = candles[-80:] if len(candles) >= 80 else candles
+    if is_flat_market(window):
+        return None, "flat_low_volatility"
+
     closes = [c["close"] for c in window]
     bar = window[-1]
     price = bar["close"]
@@ -642,67 +671,106 @@ def evaluate_six_indicators(candles):
     def build_for_direction(direction):
         if not passes_ema50_key(price, ema50[-1], direction):
             return None, f"{direction.lower()}_ema50_block"
+        if not passes_pullback_rule(window, ema9[-1], ema21[-1], direction):
+            return None, f"{direction.lower()}_no_pullback"
         if not passes_doji_lock_rule(window, bar):
             return None, f"{direction.lower()}_doji_lock"
         if not passes_wick_rejection_rule(bar, direction):
             return None, f"{direction.lower()}_wick_rejection"
-        if has_trend_exhaustion_or_bounce_risk(window, bar, direction):
-            return None, f"{direction.lower()}_exhaustion_or_bounce"
 
         passed = 0
         score = 0
 
         if direction == "CALL":
+            # 1. EMA 9/21
             if ema9[-1] > ema21[-1]:
                 passed += 1
                 score += 2
+            else:
+                return None, "call_ema_against"
+
+            # 2. MACD
             if macd_line[-1] > signal_line[-1] and hist_line[-1] > 0:
                 passed += 1
                 score += 2
-            elif macd_line[-1] >= signal_line[-1]:
-                score += 1
-            if 48.0 <= rsi_val <= 72.0:
-                passed += 1
-                score += 2
-            if price > bb_mid[-1] and bb_pos <= 0.86:
-                passed += 1
-                score += 2
-            if sk > sd and 22.0 <= sk <= 80.0:
-                passed += 1
-                score += 2
-            if pdi_val >= mdi_val:
-                passed += 1
-                score += 2
+            else:
+                return None, "call_macd_against"
 
-            if score < MIN_STRONG_SCORE or passed < MIN_STRATEGIES_PASS:
-                return None, f"call_weak(score={score},pass={passed})"
+            # 3. RSI (14)
+            if 48.0 <= rsi_val <= 70.0:
+                passed += 1
+                score += 2
+            else:
+                return None, "call_rsi_against"
+
+            # 4. Bollinger Bands (anile si vote kont CALL)
+            if price > bb_mid[-1] and bb_pos <= 0.85:
+                passed += 1
+                score += 2
+            else:
+                return None, "call_bb_against"
+
+            # 5. Stochastique (anile si vote kont CALL)
+            if sk > sd and 25.0 <= sk <= 78.0:
+                passed += 1
+                score += 2
+            else:
+                return None, "call_stoch_against"
+
+            # 6. ADX +DI/-DI
+            if pdi_val > mdi_val:
+                passed += 1
+                score += 2
+            else:
+                return None, "call_dmi_against"
 
         elif direction == "PUT":
+            # 1. EMA 9/21
             if ema9[-1] < ema21[-1]:
                 passed += 1
                 score += 2
+            else:
+                return None, "put_ema_against"
+
+            # 2. MACD
             if macd_line[-1] < signal_line[-1] and hist_line[-1] < 0:
                 passed += 1
                 score += 2
-            elif macd_line[-1] <= signal_line[-1]:
-                score += 1
-            if 28.0 <= rsi_val <= 52.0:
-                passed += 1
-                score += 2
-            if price < bb_mid[-1] and bb_pos >= 0.14:
-                passed += 1
-                score += 2
-            if sk < sd and 20.0 <= sk <= 78.0:
-                passed += 1
-                score += 2
-            if mdi_val >= pdi_val:
-                passed += 1
-                score += 2
+            else:
+                return None, "put_macd_against"
 
-            if score < MIN_STRONG_SCORE or passed < MIN_STRATEGIES_PASS:
-                return None, f"put_weak(score={score},pass={passed})"
+            # 3. RSI (14)
+            if 30.0 <= rsi_val <= 52.0:
+                passed += 1
+                score += 2
+            else:
+                return None, "put_rsi_against"
+
+            # 4. Bollinger Bands (anile si vote kont PUT)
+            if price < bb_mid[-1] and bb_pos >= 0.15:
+                passed += 1
+                score += 2
+            else:
+                return None, "put_bb_against"
+
+            # 5. Stochastique (anile si vote kont PUT)
+            if sk < sd and 22.0 <= sk <= 75.0:
+                passed += 1
+                score += 2
+            else:
+                return None, "put_stoch_against"
+
+            # 6. ADX +DI/-DI
+            if mdi_val > pdi_val:
+                passed += 1
+                score += 2
+            else:
+                return None, "put_dmi_against"
         else:
             return None, "invalid_direction"
+
+        if passed < MIN_STRATEGIES_PASS or score < MIN_STRONG_SCORE:
+            return None, f"{direction.lower()}_not_6_of_6({passed}/6)"
 
         hist_win_pct, samples = compute_real_historical_win_rate(candles, direction, adx_val)
         if hist_win_pct is not None and hist_win_pct < MIN_REAL_WIN_PCT:
@@ -721,7 +789,7 @@ def evaluate_six_indicators(candles):
             "adx": adx_val,
             "ref_quote": price,
             "candle_time": bar["time"]
-        }, f"{direction}_STRONG pct={pct}% pass={passed}/6 score={score}"
+        }, f"{direction}_6OF6 pct={pct}% score={score}"
 
     call_data, call_diag = build_for_direction("CALL")
     if call_data:
@@ -749,14 +817,17 @@ def build_live_window(symbol, histories, current_bar):
 
 
 def score_setup_quality(candles):
-    sig, _ = evaluate_six_indicators(candles)
-    if sig is not None:
-        return round(200.0 + float(sig["pct"]) + min(25.0, float(sig["adx"])), 2)
-
-    if len(candles) < MIN_CANDLES:
+    if not candles or len(candles) < MIN_CANDLES:
         return 0.0
 
     window = candles[-80:] if len(candles) >= 80 else candles
+    if is_flat_market(window):
+        return 0.0
+
+    sig, _ = evaluate_six_indicators(window)
+    if sig is not None:
+        return round(200.0 + float(sig["pct"]) + min(25.0, float(sig["adx"])), 2)
+
     closes = [c["close"] for c in window]
     ema9 = calc_ema_aligned(closes, 9)
     ema21 = calc_ema_aligned(closes, 21)
@@ -786,7 +857,7 @@ def format_signal_message(pair, entry_time_str, signal_data, entry_quote=None):
     emoji = "🟢" if signal_data["direction"] == "CALL" else "🔴"
     quote_str = format_price(entry_quote) if entry_quote is not None else format_price(signal_data["ref_quote"])
     return (
-        f"🤖 {VERSION} — STRONG\n"
+        f"🤖 {VERSION} — STRONG (6/6)\n"
         f"{emoji} {signal_data['direction']} | {pair}\n"
         f"📊 {signal_data['pct']}%{signal_data['sample_note']} | {signal_data['passed']}/{signal_data['total_strategies']} estrateji pase\n"
         f"🎯 Kot: {quote_str}\n"
@@ -1100,7 +1171,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                                 "last_price": price
                             }
                             locked_order = None
-                            log(f"{symbol}: SENT STRONG SIGNAL {signal_data['direction']} -> {entry_time_str} | {diag}")
+                            log(f"{symbol}: SENT 6/6 SIGNAL {signal_data['direction']} -> {entry_time_str} | {diag}")
                     else:
                         if locked_order is not None and locked_order["symbol"] == symbol:
                             log(f"{symbol}: Cancelled at 2-3s check ({diag}). Cooling down {CANCEL_COOLDOWN_SEC}s.")
