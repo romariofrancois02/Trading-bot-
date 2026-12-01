@@ -26,19 +26,13 @@ CONFIRM_WINDOW_MAX = 3.0  # Verifikasyon final nan dènye 0s–3s anvan fèmti b
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1   # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 300    # Chèche yon opòtinite nan 5 minit max
-MAX_STREAM_PAIRS = 5      # Siveye pè yo sou /v1/stream
+MAX_STREAM_PAIRS = 5      # Siveye 4 pè (A, B, C, D) sou /v1/stream
 
 MIN_CONFIDENCE = 80.0     # Konfyans teknik minimòm (>= 80%)
 MIN_REAL_WIN_RATE = 60.0  # Pousantaj win reyèl minimòm sou istwa bouji pè a
 MIN_BACKTEST_TRADES = 4   # Omwen 4 siyal istorik pou valide win rate la
 MIN_ADX = 20.0            # Filtè fòs tandans balanse pou l ka jwenn siyal
 MAX_CONSECUTIVE_CANDLES = 3  # Evite antre apre 4+ bouji menm koulè (fatig / rebondisman)
-
-# Paramèt Advanced Trendline Strategy
-TRENDLINE_LOOKBACK = 45
-TRENDLINE_SWING_ORDER = 2
-TRENDLINE_TOUCH_TOLERANCE = 0.0018   # ~0.18% distans ak liy tandans lan
-TRENDLINE_BREAK_THRESHOLD = 0.0008   # ~0.08% kasaj klè sou liy tandans lan
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 55
@@ -96,7 +90,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/6.6-TL",
+            "User-Agent": "RomarioProM1/6.5",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -244,11 +238,10 @@ def format_signal_message(pair, payout, entry_time_str, sec_left, signal_data, r
     else:
         wr_text = f"Konfyans: {signal_data['win_prob']}%"
 
-    tl_tag = signal_data.get("tl_mode", "TL:NONE")
     return (
         f"{emoji} {signal_data['direction']} | {pair} ({payout:.0f}%)\n"
         f"🎯 Kot: {quote_str} | ⏭️ {entry_time_str} (60s)\n"
-        f"📊 {wr_text} | {tl_tag} | {sec_left}s anvan fèmti"
+        f"📊 {wr_text} | {sec_left}s anvan fèmti"
     )
 
 
@@ -261,7 +254,7 @@ def handle_otcharts_60s_result(pair, payout, is_win, entry_quote, exit_quote, se
 
 
 # =====================================================
-# 3. KALKIL ENDIKATÈ YO + ADVANCED TRENDLINE STRATEGY
+# 3. KALKIL ENDIKATÈ YO (EMA 5/9/21, RSI 14, MACD, BB, STOCH, ADX + DI)
 # =====================================================
 def calc_ema_aligned(values, period):
     n = len(values)
@@ -464,133 +457,8 @@ def calc_adx_aligned(candles, period=14):
     return adx_out, plus_di_out, minus_di_out
 
 
-def _find_swing_pivots(sub_candles, order=2, kind="low"):
-    """
-    Jwenn pwen pivot lokal (swing lows oswa swing highs) sou bouji ki deja etabli yo.
-    """
-    pivots = []
-    n = len(sub_candles)
-    if n < order * 2 + 1:
-        return pivots
-
-    for i in range(order, n - order):
-        val = sub_candles[i]["low"] if kind == "low" else sub_candles[i]["high"]
-        is_pivot = True
-        for j in range(i - order, i + order + 1):
-            if j == i:
-                continue
-            other = sub_candles[j]["low"] if kind == "low" else sub_candles[j]["high"]
-            if kind == "low" and other <= val:
-                is_pivot = False
-                break
-            if kind == "high" and other >= val:
-                is_pivot = False
-                break
-        if is_pivot:
-            pivots.append((i, val))
-    return pivots
-
-
-def calc_trendline_signal(candles):
-    """
-    Advanced Trendline Strategy:
-    - Trase liy sipò òs (2+ swing lows k ap monte) -> chèche Bounce CALL oswa Break PUT.
-    - Trase liy rezistans bès (2+ swing highs k ap desann) -> chèche Bounce PUT oswa Break CALL.
-    - Verifye tou si gen yon liy trendline ki opoze dirèkteman ak antre a.
-    """
-    result = {
-        "call_boost": 0,
-        "put_boost": 0,
-        "block_call": False,
-        "block_put": False,
-        "mode": "TL:NONE",
-        "detail": "none"
-    }
-
-    if len(candles) < TRENDLINE_LOOKBACK + 2:
-        return result
-
-    # Itilize bouji anvan bouji k ap fòme a pou pa gen repainting sou pivot yo
-    history = candles[-TRENDLINE_LOOKBACK - 1:-1]
-    curr = candles[-1]
-    price = curr["close"]
-    body = abs(curr["close"] - curr["open"])
-    bullish = curr["close"] > curr["open"]
-    bearish = curr["close"] < curr["open"]
-    lower_wick = min(curr["open"], curr["close"]) - curr["low"]
-    upper_wick = curr["high"] - max(curr["open"], curr["close"])
-
-    n_hist = len(history)
-    curr_idx = n_hist  # pozisyon pwojeksyon pou bouji aktyèl la
-
-    # 1. Trendline Sipò Òs (Ascending Support Trendline)
-    swing_lows = _find_swing_pivots(history, order=TRENDLINE_SWING_ORDER, kind="low")
-    if len(swing_lows) >= 2:
-        (i1, p1), (i2, p2) = swing_lows[-2], swing_lows[-1]
-        if i2 > i1 and p2 > p1 and (curr_idx - i2) <= 22:
-            slope = (p2 - p1) / float(i2 - i1)
-            tl_val = p2 + slope * (curr_idx - i2)
-            if tl_val > 1e-12:
-                rel_diff = (price - tl_val) / tl_val
-                low_diff = (curr["low"] - tl_val) / tl_val
-
-                # Rebondisman pwòp sou trendline òs -> CALL
-                if low_diff <= TRENDLINE_TOUCH_TOLERANCE and -0.0005 <= rel_diff <= TRENDLINE_TOUCH_TOLERANCE * 1.5:
-                    if bullish and (lower_wick >= body * 0.35 or price >= tl_val):
-                        result["call_boost"] += 2
-                        result["mode"] = "TL:BOUNCE_UP"
-                        result["detail"] = f"asc_tl_bounce@{format_price(tl_val)}"
-
-                # Kasaj klè anba trendline òs -> PUT
-                elif rel_diff < -TRENDLINE_BREAK_THRESHOLD and bearish and body > 0:
-                    result["put_boost"] += 2
-                    result["mode"] = "TL:BREAK_DOWN"
-                    result["detail"] = f"asc_tl_break@{format_price(tl_val)}"
-
-    # 2. Trendline Rezistans Bès (Descending Resistance Trendline)
-    swing_highs = _find_swing_pivots(history, order=TRENDLINE_SWING_ORDER, kind="high")
-    if len(swing_highs) >= 2:
-        (h1, v1), (h2, v2) = swing_highs[-2], swing_highs[-1]
-        if h2 > h1 and v2 < v1 and (curr_idx - h2) <= 22:
-            slope_d = (v2 - v1) / float(h2 - h1)
-            tl_down_val = v2 + slope_d * (curr_idx - h2)
-            if tl_down_val > 1e-12:
-                rel_diff_d = (price - tl_down_val) / tl_down_val
-                high_diff_d = (curr["high"] - tl_down_val) / tl_down_val
-
-                # Rebondisman pwòp sou trendline bès -> PUT
-                if high_diff_d >= -TRENDLINE_TOUCH_TOLERANCE and -TRENDLINE_TOUCH_TOLERANCE * 1.5 <= rel_diff_d <= 0.0005:
-                    if bearish and (upper_wick >= body * 0.35 or price <= tl_down_val):
-                        result["put_boost"] += 2
-                        result["mode"] = "TL:BOUNCE_DN"
-                        result["detail"] = f"desc_tl_bounce@{format_price(tl_down_val)}"
-
-                # Kasaj klè anwo trendline bès -> CALL
-                elif rel_diff_d > TRENDLINE_BREAK_THRESHOLD and bullish and body > 0:
-                    result["call_boost"] += 2
-                    result["mode"] = "TL:BREAK_UP"
-                    result["detail"] = f"desc_tl_break@{format_price(tl_down_val)}"
-
-                # Bloke CALL si pri a ap frape dirèkteman anba trendline bès san l pa kase l
-                if -0.0006 <= rel_diff_d <= TRENDLINE_BREAK_THRESHOLD and not (bullish and rel_diff_d > TRENDLINE_BREAK_THRESHOLD):
-                    result["block_call"] = True
-
-    # Verifye si gen yon trendline sipò òs ki bloke PUT jis anba pri a
-    if len(swing_lows) >= 2:
-        (i1, p1), (i2, p2) = swing_lows[-2], swing_lows[-1]
-        if i2 > i1 and p2 > p1 and (curr_idx - i2) <= 22:
-            slope = (p2 - p1) / float(i2 - i1)
-            tl_val = p2 + slope * (curr_idx - i2)
-            if tl_val > 1e-12:
-                rel_diff = (price - tl_val) / tl_val
-                if -TRENDLINE_BREAK_THRESHOLD <= rel_diff <= 0.0006 and not (bearish and rel_diff < -TRENDLINE_BREAK_THRESHOLD):
-                    result["block_put"] = True
-
-    return result
-
-
 # =====================================================
-# 4. EVALYASYON 6 ENDIKATÈ + TRENDLINE (BALANSE POU L JWE PWÒP EPI VOYE SIYAL)
+# 4. EVALYASYON 6 ENDIKATÈ YO (BALANSE POU L JWE PWÒP EPI VOYE SIYAL)
 # =====================================================
 def is_choppy_market(candles, lookback=6):
     if len(candles) < lookback + 1:
@@ -636,7 +504,6 @@ def evaluate_six_indicators(candles):
     bb_upper, bb_mid, bb_lower = calc_bollinger_aligned(closes, 20, 2.0)
     stoch_k, stoch_d = calc_stochastic_aligned(window, 14, 3, 3)
     adx14, plus_di, minus_di = calc_adx_aligned(window, 14)
-    tl_info = calc_trendline_signal(candles)
 
     if any(
         x is None for x in (
@@ -673,8 +540,8 @@ def evaluate_six_indicators(candles):
     consec_green = count_consecutive_color(window, True)
     consec_red = count_consecutive_color(window, False)
 
-    score_call = tl_info["call_boost"]
-    score_put = tl_info["put_boost"]
+    score_call = 0
+    score_put = 0
 
     # 1. EMA 9 / 21 + Pri sou bon bò EMA 9 (2 pwen)
     if ema9[-1] > ema21[-1] and price > ema9[-1]:
@@ -729,22 +596,19 @@ def evaluate_six_indicators(candles):
 
     diag = (
         f"CALL={score_call} PUT={score_put} ADX={adx_val:.1f} "
-        f"RSI={rsi_val:.1f} STOCH={sk:.1f} MACD={macd_state} "
-        f"BBPOS={bb_pos:.2f} TL={tl_info['mode']}"
+        f"RSI={rsi_val:.1f} STOCH={sk:.1f} MACD={macd_state} BBPOS={bb_pos:.2f}"
     )
 
     if adx_val < MIN_ADX:
         return None, f"{diag} adx_below_{MIN_ADX:.0f}"
 
-    tl_bonus = 3.0 if (tl_info["call_boost"] > 0 or tl_info["put_boost"] > 0) else 0.0
-    adx_bonus = min(4.0, max(0.0, (adx_val - MIN_ADX) * 0.25))
-    score_bonus = min(4.0, max(0.0, (abs(score_call - score_put) - 4) * 0.6))
-    win_prob = int(round(max(80.0, min(92.0, 80.0 + adx_bonus + score_bonus + tl_bonus))))
+    adx_bonus = min(5.0, max(0.0, (adx_val - MIN_ADX) * 0.25))
+    score_bonus = min(5.0, max(0.0, (abs(score_call - score_put) - 4) * 0.6))
+    win_prob = int(round(max(80.0, min(92.0, 80.0 + adx_bonus + score_bonus))))
 
     if score_call >= 8 and score_call > score_put and win_prob >= MIN_CONFIDENCE:
         if (
-            tl_info["block_call"]
-            or not live_bullish
+            not live_bullish
             or upper_wick > body * 1.0
             or consec_green > MAX_CONSECUTIVE_CANDLES
             or ema_state != "Haussier"
@@ -759,15 +623,13 @@ def evaluate_six_indicators(candles):
             "score_put": score_put,
             "win_prob": win_prob,
             "adx": adx_val,
-            "tl_mode": tl_info["mode"],
             "ref_quote": price,
             "candle_time": bar["time"]
         }, f"{diag} CALL_SIGNAL conf={win_prob}%"
 
     if score_put >= 8 and score_put > score_call and win_prob >= MIN_CONFIDENCE:
         if (
-            tl_info["block_put"]
-            or not live_bearish
+            not live_bearish
             or lower_wick > body * 1.0
             or consec_red > MAX_CONSECUTIVE_CANDLES
             or ema_state != "Baissier"
@@ -782,7 +644,6 @@ def evaluate_six_indicators(candles):
             "score_put": score_put,
             "win_prob": win_prob,
             "adx": adx_val,
-            "tl_mode": tl_info["mode"],
             "ref_quote": price,
             "candle_time": bar["time"]
         }, f"{diag} PUT_SIGNAL conf={win_prob}%"
@@ -851,7 +712,6 @@ def score_setup_quality(candles):
     ema9 = calc_ema_aligned(closes, 9)
     ema21 = calc_ema_aligned(closes, 21)
     adx14, _, _ = calc_adx_aligned(window, 14)
-    tl_info = calc_trendline_signal(candles)
 
     quality = 0.0
     if (
@@ -861,8 +721,6 @@ def score_setup_quality(candles):
         quality += 25.0
     if adx14[-1] is not None and adx14[-1] >= MIN_ADX:
         quality += min(30.0, adx14[-1])
-    if tl_info["call_boost"] > 0 or tl_info["put_boost"] > 0:
-        quality += 15.0
     if total >= MIN_BACKTEST_TRADES:
         quality += real_wr * 0.5
 
