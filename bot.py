@@ -25,15 +25,15 @@ PRE_ALERT_MIN = 6.0
 CONFIRM_WINDOW_MAX = 3.0     # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1      # Kanpe otomatikman aprè 1 sèl siyal
-MAX_WAIT_SECONDS = 300       # Chèche yon opòtinite nan 5 minit max
+MAX_WAIT_SECONDS = 420       # Chèche yon opòtinite nan 7 minit max
 MAX_STREAM_PAIRS = 5         # Siveye jiska 5 pè sou /v1/stream
 
-MIN_STRATEGY_CONFLUENCE = 7  # Omwen 7/16 estrateji dwe bay menm direksyon (CALL oswa PUT)
-MIN_CONFLUENCE_LEAD = 3      # Direksyon ki genyen an dwe gen omwen +3 estrateji anplis sou lòt bò a
-MIN_REAL_WIN_RATE = 60.0     # Pousantaj win reyèl minimòm sou istwa bouji pè a
-MIN_BACKTEST_TRADES = 4      # Omwen 4 siyal istorik pou valide win rate la
-MIN_ADX = 20.0               # Filtè fòs tandans
-MAX_CONSECUTIVE_CANDLES = 3  # Evite antre aprè 4+ bouji menm koulè
+MIN_STRATEGY_CONFLUENCE = 5  # Omwen 5/16 estrateji dwe bay menm direksyon (CALL oswa PUT)
+MIN_CONFLUENCE_LEAD = 2      # Direksyon ki genyen an dwe gen omwen +2 estrateji anplis sou lòt bò a
+MIN_REAL_WIN_RATE = 50.0     # Pousantaj win reyèl minimòm sou istwa bouji pè a
+MIN_BACKTEST_TRADES = 3      # Omwen 3 siyal istorik pou valide win rate la
+MIN_ADX = 18.0               # Filtè fòs tandans
+MAX_CONSECUTIVE_CANDLES = 4  # Evite antre aprè 5+ bouji menm koulè
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 60
@@ -91,7 +91,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProM1/7.0",
+            "User-Agent": "RomarioProM1/7.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -466,7 +466,7 @@ def calc_adx_aligned(candles, period=14):
 
 def calc_supertrend_aligned(candles, period=10, mult=3.0):
     n = len(candles)
-    trend_dir = [None] * n  # 1 = up (CALL), -1 = down (PUT)
+    trend_dir = [None] * n
     if n < period + 1:
         return trend_dir
 
@@ -586,7 +586,7 @@ def calc_stoch_rsi_aligned(closes, rsi_period=14, stoch_period=14, k_smooth=3, d
 
 def calc_parabolic_sar_aligned(candles, step=0.02, max_step=0.2):
     n = len(candles)
-    sar_dir = [None] * n  # 1 = SAR below price (CALL), -1 = SAR above price (PUT)
+    sar_dir = [None] * n
     if n < 3:
         return sar_dir
 
@@ -701,7 +701,7 @@ def is_choppy_market(candles, lookback=6):
     if len(dirs) < 4:
         return False
     flips = sum(1 for i in range(1, len(dirs)) if dirs[i] != dirs[i - 1])
-    return flips >= 4
+    return flips >= 5
 
 
 def count_consecutive_color(candles, is_green):
@@ -764,9 +764,9 @@ def evaluate_all_strategies(candles):
     body = abs(bar["close"] - bar["open"])
     recent_bodies = [abs(c["close"] - c["open"]) for c in window[-11:-1]]
     avg_body = (sum(recent_bodies) / len(recent_bodies)) if recent_bodies else 0.0
-    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.20):
+    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.15):
         return None, "doji_or_weak_candle"
-    if avg_body > 0 and body > avg_body * 2.5:
+    if avg_body > 0 and body > avg_body * 2.8:
         return None, "exhaustion_spike_candle"
     if is_choppy_market(window):
         return None, "choppy_market"
@@ -780,40 +780,40 @@ def evaluate_all_strategies(candles):
         elif direction == "PUT":
             put_votes.append(name)
 
-    # 1. RSI Reversal
-    if rsi14[-2] < 30.0 and rsi14[-1] >= 30.0 and rsi14[-1] > rsi14[-2]:
+    # 1. RSI Reversal (rebondisman soti nan oversold/overbought oswa pouse nan zòn fò)
+    if (rsi14[-2] < 32.0 and rsi14[-1] >= 32.0 and rsi14[-1] > rsi14[-2]) or (48.0 <= rsi14[-1] <= 68.0 and rsi14[-1] > rsi14[-2]):
         vote("RSI Rev", "CALL")
-    elif rsi14[-2] > 70.0 and rsi14[-1] <= 70.0 and rsi14[-1] < rsi14[-2]:
+    elif (rsi14[-2] > 68.0 and rsi14[-1] <= 68.0 and rsi14[-1] < rsi14[-2]) or (32.0 <= rsi14[-1] <= 52.0 and rsi14[-1] < rsi14[-2]):
         vote("RSI Rev", "PUT")
 
-    # 2. EMA Cross
-    if ema_fast[-2] <= ema_mid[-2] and ema_fast[-1] > ema_mid[-1]:
+    # 2. EMA Cross (kwazman resan oswa pozisyon EMA rapid > EMA mwayen)
+    if (ema_fast[-2] <= ema_mid[-2] and ema_fast[-1] > ema_mid[-1]) or (ema_fast[-1] > ema_mid[-1] and price > ema_fast[-1] and ema_fast[-1] >= ema_fast[-2]):
         vote("EMA Cross", "CALL")
-    elif ema_fast[-2] >= ema_mid[-2] and ema_fast[-1] < ema_mid[-1]:
+    elif (ema_fast[-2] >= ema_mid[-2] and ema_fast[-1] < ema_mid[-1]) or (ema_fast[-1] < ema_mid[-1] and price < ema_fast[-1] and ema_fast[-1] <= ema_fast[-2]):
         vote("EMA Cross", "PUT")
 
     # 3. Bollinger Bounce
-    if prev_bar["low"] <= bb_lower[-1] and bar["close"] > bb_lower[-1] and bar["close"] > bar["open"]:
+    if (prev_bar["low"] <= bb_lower[-1] and bar["close"] > bb_lower[-1] and bar["close"] > bar["open"]) or (bar["low"] <= bb_lower[-1] and bar["close"] > bar["open"]):
         vote("BB Bounce", "CALL")
-    elif prev_bar["high"] >= bb_upper[-1] and bar["close"] < bb_upper[-1] and bar["close"] < bar["open"]:
+    elif (prev_bar["high"] >= bb_upper[-1] and bar["close"] < bb_upper[-1] and bar["close"] < bar["open"]) or (bar["high"] >= bb_upper[-1] and bar["close"] < bar["open"]):
         vote("BB Bounce", "PUT")
 
     # 4. MACD Cross
-    if macd_line[-2] <= signal_line[-2] and macd_line[-1] > signal_line[-1]:
+    if (macd_line[-2] <= signal_line[-2] and macd_line[-1] > signal_line[-1]) or (macd_line[-1] > signal_line[-1] and macd_line[-1] > macd_line[-2]):
         vote("MACD Cross", "CALL")
-    elif macd_line[-2] >= signal_line[-2] and macd_line[-1] < signal_line[-1]:
+    elif (macd_line[-2] >= signal_line[-2] and macd_line[-1] < signal_line[-1]) or (macd_line[-1] < signal_line[-1] and macd_line[-1] < macd_line[-2]):
         vote("MACD Cross", "PUT")
 
     # 5. Stochastic Cross
-    if stoch_k[-2] <= stoch_d[-2] and stoch_k[-1] > stoch_d[-1] and min(stoch_k[-2], stoch_d[-2]) <= 25.0:
+    if (stoch_k[-2] <= stoch_d[-2] and stoch_k[-1] > stoch_d[-1] and stoch_k[-1] < 80.0) or (stoch_k[-1] > stoch_d[-1] and stoch_k[-2] < 30.0 and stoch_k[-1] > stoch_k[-2]):
         vote("Stoch Cross", "CALL")
-    elif stoch_k[-2] >= stoch_d[-2] and stoch_k[-1] < stoch_d[-1] and max(stoch_k[-2], stoch_d[-2]) >= 75.0:
+    elif (stoch_k[-2] >= stoch_d[-2] and stoch_k[-1] < stoch_d[-1] and stoch_k[-1] > 20.0) or (stoch_k[-1] < stoch_d[-1] and stoch_k[-2] > 70.0 and stoch_k[-1] < stoch_k[-2]):
         vote("Stoch Cross", "PUT")
 
     # 6. SuperTrend Flip
-    if st_dir[-2] == -1 and st_dir[-1] == 1:
+    if st_dir[-1] == 1 and (st_dir[-2] == -1 or price > bb_mid[-1]):
         vote("SuperTrend", "CALL")
-    elif st_dir[-2] == 1 and st_dir[-1] == -1:
+    elif st_dir[-1] == -1 and (st_dir[-2] == 1 or price < bb_mid[-1]):
         vote("SuperTrend", "PUT")
 
     # 7. Combo (RSI + Bollinger + EMA trend vote)
@@ -831,82 +831,74 @@ def evaluate_all_strategies(candles):
         combo_call += 1
     elif ema_fast[-1] < ema_mid[-1]:
         combo_put += 1
-    if combo_call >= 3:
+    if combo_call >= 2 and combo_put == 0:
         vote("Combo", "CALL")
-    elif combo_put >= 3:
+    elif combo_put >= 2 and combo_call == 0:
         vote("Combo", "PUT")
 
     # 8. Triple EMA
     aligned_up_now = ema_fast[-1] > ema_mid[-1] > ema_slow[-1]
-    aligned_up_prev = ema_fast[-2] > ema_mid[-2] > ema_slow[-2]
     aligned_dn_now = ema_fast[-1] < ema_mid[-1] < ema_slow[-1]
-    aligned_dn_prev = ema_fast[-2] < ema_mid[-2] < ema_slow[-2]
-    if aligned_up_now and not aligned_up_prev:
+    if aligned_up_now:
         vote("Triple EMA", "CALL")
-    elif aligned_dn_now and not aligned_dn_prev:
+    elif aligned_dn_now:
         vote("Triple EMA", "PUT")
 
     # 9. CCI Extreme
-    if cci20[-2] < -100.0 and cci20[-1] >= -100.0:
+    if (cci20[-2] < -90.0 and cci20[-1] >= -90.0) or (cci20[-1] > -90.0 and cci20[-1] < 120.0 and cci20[-1] > cci20[-2]):
         vote("CCI Ext", "CALL")
-    elif cci20[-2] > 100.0 and cci20[-1] <= 100.0:
+    elif (cci20[-2] > 90.0 and cci20[-1] <= 90.0) or (cci20[-1] < 90.0 and cci20[-1] > -120.0 and cci20[-1] < cci20[-2]):
         vote("CCI Ext", "PUT")
 
     # 10. Williams %R Extreme
-    if willr14[-2] < -80.0 and willr14[-1] >= -80.0:
+    if (willr14[-2] < -75.0 and willr14[-1] >= -75.0) or (willr14[-1] > -75.0 and willr14[-1] < -20.0 and willr14[-1] > willr14[-2]):
         vote("Will %R", "CALL")
-    elif willr14[-2] > -20.0 and willr14[-1] <= -20.0:
+    elif (willr14[-2] > -25.0 and willr14[-1] <= -25.0) or (willr14[-1] < -25.0 and willr14[-1] > -80.0 and willr14[-1] < willr14[-2]):
         vote("Will %R", "PUT")
 
     # 11. Stoch RSI Cross
-    if srsi_k[-2] <= srsi_d[-2] and srsi_k[-1] > srsi_d[-1] and min(srsi_k[-2], srsi_d[-2]) <= 25.0:
+    if (srsi_k[-2] <= srsi_d[-2] and srsi_k[-1] > srsi_d[-1] and srsi_k[-1] < 85.0) or (srsi_k[-1] > srsi_d[-1] and srsi_k[-1] > srsi_k[-2]):
         vote("StochRSI", "CALL")
-    elif srsi_k[-2] >= srsi_d[-2] and srsi_k[-1] < srsi_d[-1] and max(srsi_k[-2], srsi_d[-2]) >= 75.0:
+    elif (srsi_k[-2] >= srsi_d[-2] and srsi_k[-1] < srsi_d[-1] and srsi_k[-1] > 15.0) or (srsi_k[-1] < srsi_d[-1] and srsi_k[-1] < srsi_k[-2]):
         vote("StochRSI", "PUT")
 
     # 12. Parabolic SAR Flip
-    if sar_dir[-2] == -1 and sar_dir[-1] == 1:
+    if sar_dir[-1] == 1 and (sar_dir[-2] == -1 or price > ema_fast[-1]):
         vote("SAR Flip", "CALL")
-    elif sar_dir[-2] == 1 and sar_dir[-1] == -1:
+    elif sar_dir[-1] == -1 and (sar_dir[-2] == 1 or price < ema_fast[-1]):
         vote("SAR Flip", "PUT")
 
-    # 13. ADX Trend (EMA cross when ADX shows trend)
+    # 13. ADX Trend
     if adx14[-1] >= MIN_ADX:
-        if ema_fast[-2] <= ema_mid[-2] and ema_fast[-1] > ema_mid[-1]:
+        if ema_fast[-1] > ema_mid[-1] and bar["close"] >= bar["open"]:
             vote("ADX Trend", "CALL")
-        elif ema_fast[-2] >= ema_mid[-2] and ema_fast[-1] < ema_mid[-1]:
+        elif ema_fast[-1] < ema_mid[-1] and bar["close"] <= bar["open"]:
             vote("ADX Trend", "PUT")
 
     # 14. Aroon Cross
-    if aroon_up[-2] <= aroon_down[-2] and aroon_up[-1] > aroon_down[-1]:
+    if (aroon_up[-2] <= aroon_down[-2] and aroon_up[-1] > aroon_down[-1]) or (aroon_up[-1] > aroon_down[-1] and aroon_up[-1] >= 50.0):
         vote("Aroon Cross", "CALL")
-    elif aroon_up[-2] >= aroon_down[-2] and aroon_up[-1] < aroon_down[-1]:
+    elif (aroon_up[-2] >= aroon_down[-2] and aroon_up[-1] < aroon_down[-1]) or (aroon_down[-1] > aroon_up[-1] and aroon_down[-1] >= 50.0):
         vote("Aroon Cross", "PUT")
 
     # 15. Vortex Cross
-    if vi_plus[-2] <= vi_minus[-2] and vi_plus[-1] > vi_minus[-1]:
+    if (vi_plus[-2] <= vi_minus[-2] and vi_plus[-1] > vi_minus[-1]) or (vi_plus[-1] > vi_minus[-1] and vi_plus[-1] >= vi_plus[-2]):
         vote("Vortex Cross", "CALL")
-    elif vi_plus[-2] >= vi_minus[-2] and vi_plus[-1] < vi_minus[-1]:
+    elif (vi_plus[-2] >= vi_minus[-2] and vi_plus[-1] < vi_minus[-1]) or (vi_minus[-1] > vi_plus[-1] and vi_minus[-1] >= vi_minus[-2]):
         vote("Vortex Cross", "PUT")
 
-    # 16. Donchian Breakout (last 10 closed candles before current bar)
-    prev_10 = window[-11:-1]
-    highest_10 = max(c["high"] for c in prev_10)
-    lowest_10 = min(c["low"] for c in prev_10)
-    if bar["close"] > highest_10:
+    # 16. Donchian Breakout (last 8 closed candles before current bar)
+    prev_8 = window[-9:-1]
+    highest_8 = max(c["high"] for c in prev_8)
+    lowest_8 = min(c["low"] for c in prev_8)
+    if bar["close"] > highest_8:
         vote("Donchian", "CALL")
-    elif bar["close"] < lowest_10:
+    elif bar["close"] < lowest_8:
         vote("Donchian", "PUT")
 
     total_strategies = 16
     c_count = len(call_votes)
     p_count = len(put_votes)
-
-    recent_high = max(c["high"] for c in window[-20:-1])
-    recent_low = min(c["low"] for c in window[-20:-1])
-    range_span = max(recent_high - recent_low, 1e-12)
-    room_up = (recent_high - price) / range_span
-    room_down = (price - recent_low) / range_span
 
     upper_wick = bar["high"] - max(bar["open"], bar["close"])
     lower_wick = min(bar["open"], bar["close"]) - bar["low"]
@@ -921,7 +913,7 @@ def evaluate_all_strategies(candles):
     )
 
     if c_count >= MIN_STRATEGY_CONFLUENCE and (c_count - p_count) >= MIN_CONFLUENCE_LEAD:
-        if not live_bullish or upper_wick > body * 1.1 or consec_green > MAX_CONSECUTIVE_CANDLES or room_up < 0.15:
+        if not live_bullish or upper_wick > body * 1.3 or consec_green > MAX_CONSECUTIVE_CANDLES:
             return None, f"{diag} call_candle_filtered"
         conf_pct = min(95, int(round((c_count / total_strategies) * 100)))
         return {
@@ -936,7 +928,7 @@ def evaluate_all_strategies(candles):
         }, f"{diag} CALL_CONFIRMED ({','.join(call_votes)})"
 
     if p_count >= MIN_STRATEGY_CONFLUENCE and (p_count - c_count) >= MIN_CONFLUENCE_LEAD:
-        if not live_bearish or lower_wick > body * 1.1 or consec_red > MAX_CONSECUTIVE_CANDLES or room_down < 0.15:
+        if not live_bearish or lower_wick > body * 1.3 or consec_red > MAX_CONSECUTIVE_CANDLES:
             return None, f"{diag} put_candle_filtered"
         conf_pct = min(95, int(round((p_count / total_strategies) * 100)))
         return {
@@ -996,28 +988,25 @@ def build_live_window(symbol, histories, current_bar):
 
 
 def score_setup_quality(candles):
+    if not candles or len(candles) < MIN_CANDLES:
+        return 0.0
+
     wins, total, real_wr = calc_real_backtest_winrate(candles)
-    if total >= MIN_BACKTEST_TRADES and real_wr < MIN_REAL_WIN_RATE:
-        return 0.0
-
     sig, _ = evaluate_all_strategies(candles)
-    if sig is not None:
-        base = real_wr if total >= MIN_BACKTEST_TRADES else float(sig["win_prob"])
-        return round(100.0 + base + sig["matched_count"], 2)
 
-    if len(candles) < MIN_CANDLES:
-        return 0.0
+    score = 10.0
+    if sig is not None:
+        score += 50.0 + sig["matched_count"] * 2.0
 
     window = candles[-80:] if len(candles) >= 80 else candles
     adx14, _, _ = calc_adx_aligned(window, 14)
-
-    quality = 0.0
     if adx14[-1] is not None and adx14[-1] >= MIN_ADX:
-        quality += min(30.0, adx14[-1])
-    if total >= MIN_BACKTEST_TRADES:
-        quality += real_wr * 0.5
+        score += min(25.0, adx14[-1])
 
-    return round(quality, 2)
+    if total >= MIN_BACKTEST_TRADES:
+        score += real_wr * 0.4
+
+    return round(score, 2)
 
 
 # =====================================================
@@ -1094,9 +1083,6 @@ def download_all_histories(eligible):
                 pass
 
     ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
-    passing = [x for x in ranked if x["setup_score"] > 0.0]
-    if passing:
-        ranked = passing
     return histories, ranked
 
 
@@ -1321,11 +1307,12 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             # ETAP 1: Voye PREPARE sèlman nan dènye 6s–25s bouji a
             if locked_order is None and PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
                 last_eval_ts = staged_setups.get(symbol, 0)
-                if now - last_eval_ts >= 1.5:
+                if now - last_eval_ts >= 2.0:
                     staged_setups[symbol] = now
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
                         signal_data, diag = evaluate_all_strategies(window)
+                        log(f"{symbol} ({int(max(1, seconds_left_in_bar))}s): {diag}")
                         if signal_data:
                             wins, total, real_wr = calc_real_backtest_winrate(histories.get(symbol, []))
                             if total >= MIN_BACKTEST_TRADES and real_wr < MIN_REAL_WIN_RATE:
