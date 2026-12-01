@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (POCKET BIP 6 STRAT | MIN 2/6 - 6/6 & 0 OPPOZE, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (POCKET BIP 6 STRAT M1 60s, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -52,11 +52,12 @@ STOCH_OVERBOUGHT = 80.0
 ADX_PERIOD = 14
 MIN_ADX = 20.0               # Tandans klè (evite mache plat)
 
-MIN_STRATEGY_CONFLUENCE = 2  # Minimum 2/6 (2, 3, 4, 5, 6) + direksyon opoze a dwe 0
-REQUIRE_ZERO_OPPOSITE = True # Egzije 0 CALL lè se PUT, epi 0 PUT lè se CALL
-MIN_REAL_WIN_RATE = 0.0      # Pa bloke bon siyal tan reyèl poutèt ti echantiyon backtest
+MIN_STRATEGY_CONFLUENCE = 3  # Minimum 3/6 (3, 4, 5, 6)
+MAX_OPPOSITE_WHEN_ZERO = 0   # Pou 3/6, direksyon opoze a dwe 0
+MAX_OPPOSITE_WHEN_STRONG = 1 # Pou 4/6+, maksimòm 1 vòt opoze pèmèt
+MIN_REAL_WIN_RATE = 0.0
 MIN_BACKTEST_TRADES = 5
-MAX_CONSECUTIVE_CANDLES = 4  # Evite antre aprè 5+ bouji menm koulè (fatig)
+MAX_CONSECUTIVE_CANDLES = 4
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 55
@@ -114,7 +115,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPocketBip/3.2",
+            "User-Agent": "RomarioProPocketBip/3.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -241,7 +242,7 @@ def send_telegram_fn(message):
 # =====================================================
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, matched_count, total_strats, direction):
     msg = (
-        f"⚡ PREPARE ({direction} | {matched_count}/{total_strats} strat, 0 opoze): {symbol} ({payout:.0f}%)\n"
+        f"⚡ PREPARE ({direction} | {matched_count}/{total_strats} strat): {symbol} ({payout:.0f}%)\n"
         f"⏳ Siyal final nan ~{sec_left}s ({entry_time_str} UTC-5)"
     )
     return send_telegram_fn(msg)
@@ -267,7 +268,7 @@ def format_signal_message(pair, payout, entry_time_str, sec_left, signal_data, r
     return (
         f"{emoji} {signal_data['direction']} | {pair} ({payout:.0f}%)\n"
         f"🎯 Kot: {quote_str} | ⏭️ {entry_time_str} (60s)\n"
-        f"🧩 Konfimasyon: {signal_data['matched_count']}/{signal_data['total_strategies']} (0 opoze: {matched_list})\n"
+        f"🧩 Konfimasyon: {signal_data['matched_count']}/{signal_data['total_strategies']} ({matched_list})\n"
         f"📊 {wr_text} | {sec_left}s anvan fèmti"
     )
 
@@ -485,7 +486,7 @@ def calc_adx_aligned(candles, period=ADX_PERIOD):
 
 
 # =====================================================
-# 4. EVALYASYON 6 ESTRATEJI YO (0 CALL / 2-6 PUT | 0 PUT / 2-6 CALL)
+# 4. EVALYASYON 6 ESTRATEJI YO
 # =====================================================
 def is_choppy_market(candles, lookback=6):
     if len(candles) < lookback + 1:
@@ -623,8 +624,8 @@ def evaluate_pocket_bip_strategies(candles):
         f"ADX={adx14[-1]:.1f} RSI={rsi14[-1]:.1f} ROOM_UP={room_up:.2f} ROOM_DN={room_down:.2f}"
     )
 
-    call_opp_ok = (p_count == 0) if REQUIRE_ZERO_OPPOSITE else (c_count > p_count)
-    if c_count >= MIN_STRATEGY_CONFLUENCE and call_opp_ok:
+    max_opp_call = MAX_OPPOSITE_WHEN_ZERO if c_count < 4 else MAX_OPPOSITE_WHEN_STRONG
+    if c_count >= MIN_STRATEGY_CONFLUENCE and p_count <= max_opp_call and (c_count - p_count) >= 2:
         if (
             not live_bullish
             or price <= prev_bar["close"]
@@ -647,8 +648,8 @@ def evaluate_pocket_bip_strategies(candles):
             "candle_time": bar["time"]
         }, f"{diag} CALL_CONFIRMED ({','.join(call_votes)})"
 
-    put_opp_ok = (c_count == 0) if REQUIRE_ZERO_OPPOSITE else (p_count > c_count)
-    if p_count >= MIN_STRATEGY_CONFLUENCE and put_opp_ok:
+    max_opp_put = MAX_OPPOSITE_WHEN_ZERO if p_count < 4 else MAX_OPPOSITE_WHEN_STRONG
+    if p_count >= MIN_STRATEGY_CONFLUENCE and c_count <= max_opp_put and (p_count - c_count) >= 2:
         if (
             not live_bearish
             or price >= prev_bar["close"]
