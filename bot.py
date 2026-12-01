@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (POCKET BIP 6 STRAT | MIN 2/6 - 3/6 & 0 OPPOZE, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (POCKET BIP 6 STRAT | MIN 2/6 - 6/6 & 0 OPPOZE, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -54,9 +54,9 @@ MIN_ADX = 20.0               # Tandans klè (evite mache plat)
 
 MIN_STRATEGY_CONFLUENCE = 2  # Minimum 2/6 (2, 3, 4, 5, 6) + direksyon opoze a dwe 0
 REQUIRE_ZERO_OPPOSITE = True # Egzije 0 CALL lè se PUT, epi 0 PUT lè se CALL
-MIN_REAL_WIN_RATE = 55.0     # Pousantaj win reyèl minimòm sou istwa bouji pè a
-MIN_BACKTEST_TRADES = 3      # Omwen 3 siyal istorik pou valide win rate la
-MAX_CONSECUTIVE_CANDLES = 3  # Evite antre aprè 4+ bouji menm koulè (fatig)
+MIN_REAL_WIN_RATE = 0.0      # Pa bloke bon siyal tan reyèl poutèt ti echantiyon backtest
+MIN_BACKTEST_TRADES = 5
+MAX_CONSECUTIVE_CANDLES = 4  # Evite antre aprè 5+ bouji menm koulè (fatig)
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 55
@@ -114,7 +114,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPocketBip/3.1",
+            "User-Agent": "RomarioProPocketBip/3.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -257,8 +257,8 @@ def format_signal_message(pair, payout, entry_time_str, sec_left, signal_data, r
     quote_str = format_price(entry_quote) if entry_quote is not None else format_price(signal_data["ref_quote"])
 
     wins, total, real_wr = real_wr_info
-    if total >= MIN_BACKTEST_TRADES:
-        wr_text = f"Win Reyèl: {real_wr:.0f}% ({wins}/{total})"
+    if total >= MIN_BACKTEST_TRADES and real_wr > 0:
+        wr_text = f"Win Istwa: {real_wr:.0f}% ({wins}/{total})"
     else:
         wr_text = f"Konfyans: {signal_data['win_prob']}%"
 
@@ -499,7 +499,7 @@ def is_choppy_market(candles, lookback=6):
     if len(dirs) < 4:
         return False
     flips = sum(1 for i in range(1, len(dirs)) if dirs[i] != dirs[i - 1])
-    return flips >= 3
+    return flips >= 4
 
 
 def count_consecutive_color(candles, is_green):
@@ -546,9 +546,9 @@ def evaluate_pocket_bip_strategies(candles):
     body = abs(bar["close"] - bar["open"])
     recent_bodies = [abs(c["close"] - c["open"]) for c in window[-11:-1]]
     avg_body = (sum(recent_bodies) / len(recent_bodies)) if recent_bodies else 0.0
-    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.25):
+    if body <= 1e-12 or (avg_body > 0 and body < avg_body * 0.22):
         return None, "doji_or_weak_candle"
-    if avg_body > 0 and body > avg_body * 2.4:
+    if avg_body > 0 and body > avg_body * 2.5:
         return None, "exhaustion_spike_candle"
     if is_choppy_market(window):
         return None, "choppy_market"
@@ -563,9 +563,9 @@ def evaluate_pocket_bip_strategies(candles):
             put_votes.append(name)
 
     # 1. RSI (14)
-    if (rsi14[-2] < RSI_OVERSOLD and rsi14[-1] >= RSI_OVERSOLD) or (50.0 < rsi14[-1] <= 66.0 and rsi14[-1] > rsi14[-2]):
+    if (rsi14[-2] < RSI_OVERSOLD and rsi14[-1] >= RSI_OVERSOLD) or (50.0 < rsi14[-1] <= 72.0 and rsi14[-1] > rsi14[-2]):
         vote("RSI (14)", "CALL")
-    elif (rsi14[-2] > RSI_OVERBOUGHT and rsi14[-1] <= RSI_OVERBOUGHT) or (34.0 <= rsi14[-1] < 50.0 and rsi14[-1] < rsi14[-2]):
+    elif (rsi14[-2] > RSI_OVERBOUGHT and rsi14[-1] <= RSI_OVERBOUGHT) or (25.0 <= rsi14[-1] < 50.0 and rsi14[-1] < rsi14[-2]):
         vote("RSI (14)", "PUT")
 
     # 2. MACD (12, 26, 9)
@@ -577,9 +577,9 @@ def evaluate_pocket_bip_strategies(candles):
     # 3. Bollinger (20, 2.0)
     bb_span = max(bb_upper[-1] - bb_lower[-1], 1e-12)
     bb_pos = (price - bb_lower[-1]) / bb_span
-    if (prev_bar["low"] <= bb_lower[-1] and price > bb_lower[-1]) or (price > bb_mid[-1] and bb_pos <= 0.80 and price > bar["open"]):
+    if (prev_bar["low"] <= bb_lower[-1] and price > bb_lower[-1]) or (price > bb_mid[-1] and bb_pos <= 0.90 and price > bar["open"]):
         vote("Bollinger", "CALL")
-    elif (prev_bar["high"] >= bb_upper[-1] and price < bb_upper[-1]) or (price < bb_mid[-1] and bb_pos >= 0.20 and price < bar["open"]):
+    elif (prev_bar["high"] >= bb_upper[-1] and price < bb_upper[-1]) or (price < bb_mid[-1] and bb_pos >= 0.10 and price < bar["open"]):
         vote("Bollinger", "PUT")
 
     # 4. EMA 9/21
@@ -589,9 +589,9 @@ def evaluate_pocket_bip_strategies(candles):
         vote("EMA 9/21", "PUT")
 
     # 5. Stochastique (14, 3, 3)
-    if (stoch_k[-2] <= stoch_d[-2] and stoch_k[-1] > stoch_d[-1] and stoch_k[-1] <= 75.0) or (stoch_k[-1] > stoch_d[-1] and stoch_k[-1] > stoch_k[-2] and stoch_k[-1] <= 75.0):
+    if (stoch_k[-2] <= stoch_d[-2] and stoch_k[-1] > stoch_d[-1] and stoch_k[-1] <= 80.0) or (stoch_k[-1] > stoch_d[-1] and stoch_k[-1] > stoch_k[-2] and stoch_k[-1] <= 80.0):
         vote("Stochastique", "CALL")
-    elif (stoch_k[-2] >= stoch_d[-2] and stoch_k[-1] < stoch_d[-1] and stoch_k[-1] >= 25.0) or (stoch_k[-1] < stoch_d[-1] and stoch_k[-1] < stoch_k[-2] and stoch_k[-1] >= 25.0):
+    elif (stoch_k[-2] >= stoch_d[-2] and stoch_k[-1] < stoch_d[-1] and stoch_k[-1] >= 20.0) or (stoch_k[-1] < stoch_d[-1] and stoch_k[-1] < stoch_k[-2] and stoch_k[-1] >= 20.0):
         vote("Stochastique", "PUT")
 
     # 6. ADX (14)
@@ -628,11 +628,11 @@ def evaluate_pocket_bip_strategies(candles):
         if (
             not live_bullish
             or price <= prev_bar["close"]
-            or upper_wick > body * 0.65
+            or upper_wick > body * 0.70
             or consec_green > MAX_CONSECUTIVE_CANDLES
-            or room_up < 0.20
-            or rsi14[-1] > 66.0
-            or bb_pos > 0.80
+            or room_up < 0.05
+            or rsi14[-1] > 72.0
+            or bb_pos > 0.90
         ):
             return None, f"{diag} call_filtered_top_or_weak"
         conf_pct = min(96, int(round(78 + (c_count * 3))))
@@ -652,11 +652,11 @@ def evaluate_pocket_bip_strategies(candles):
         if (
             not live_bearish
             or price >= prev_bar["close"]
-            or lower_wick > body * 0.65
+            or lower_wick > body * 0.70
             or consec_red > MAX_CONSECUTIVE_CANDLES
-            or room_down < 0.20
-            or rsi14[-1] < 34.0
-            or bb_pos < 0.20
+            or room_down < 0.05
+            or rsi14[-1] < 25.0
+            or bb_pos < 0.10
         ):
             return None, f"{diag} put_filtered_bottom_or_weak"
         conf_pct = min(96, int(round(78 + (p_count * 3))))
@@ -1009,7 +1009,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     sig_closed, diag_closed = evaluate_pocket_bip_strategies(closed_window)
                     real_wr_info = calc_real_backtest_winrate(histories[symbol][:-1])
                     _, total_bt, real_wr_bt = real_wr_info
-                    if sig_closed and not (total_bt >= MIN_BACKTEST_TRADES and real_wr_bt < MIN_REAL_WIN_RATE):
+                    if sig_closed and not (MIN_REAL_WIN_RATE > 0 and total_bt >= MIN_BACKTEST_TRADES and real_wr_bt < MIN_REAL_WIN_RATE):
                         if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], 1, sig_closed, real_wr_info):
                             active_trade["entry_price"] = price
                     else:
@@ -1041,7 +1041,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         log(f"{symbol} ({int(max(1, seconds_left_in_bar))}s): {diag}")
                         if signal_data:
                             wins, total, real_wr = calc_real_backtest_winrate(histories.get(symbol, []))
-                            if total >= MIN_BACKTEST_TRADES and real_wr < MIN_REAL_WIN_RATE:
+                            if MIN_REAL_WIN_RATE > 0 and total >= MIN_BACKTEST_TRADES and real_wr < MIN_REAL_WIN_RATE:
                                 log(f"{symbol}: Skipped pre-alert (real WR {real_wr:.0f}% < {MIN_REAL_WIN_RATE:.0f}%)")
                                 continue
 
@@ -1082,7 +1082,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     if signal_data:
                         real_wr_info = calc_real_backtest_winrate(histories.get(symbol, []))
                         _, total_bt, real_wr_bt = real_wr_info
-                        if total_bt >= MIN_BACKTEST_TRADES and real_wr_bt < MIN_REAL_WIN_RATE:
+                        if MIN_REAL_WIN_RATE > 0 and total_bt >= MIN_BACKTEST_TRADES and real_wr_bt < MIN_REAL_WIN_RATE:
                             current["final_verified"] = True
                             if locked_order is not None:
                                 send_cancelled_pair_alert(symbol, locked_order["direction"])
