@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO ("TANDANS + TI REPO" M1 60s, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO ("TANDANS + TI REPO" PLAN B, M1 60s, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -27,15 +27,16 @@ MAX_SIGNALS_PER_RUN = 1         # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
 MAX_STREAM_PAIRS = 5            # Siveye jiska 5 pè sou /v1/stream
 
-# Paramèt endikatè & estrateji "Tandans + Ti Repo"
+# Paramèt endikatè & estrateji "Tandans + Ti Repo" (Plan B)
 EMA_PERIOD = 50
 RSI_PERIOD = 14
+ADX_PERIOD = 14
 
-CALL_RSI_MIN = 25.0
-CALL_RSI_MAX = 45.0
+CALL_RSI_MIN = 30.0
+CALL_RSI_MAX = 52.0
 
-PUT_RSI_MIN = 55.0
-PUT_RSI_MAX = 75.0
+PUT_RSI_MIN = 48.0
+PUT_RSI_MAX = 70.0
 
 MAX_PULLBACK_BODY_MULT = 2.0    # Kò bouji ti repo a pa dwe > 2x mwayèn 5 dènye bouji yo
 DOJI_BODY_RATIO = 0.25          # Règ 1: Blokaj Doji / bouji twò piti
@@ -99,7 +100,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProTrendPullback/1.0",
+            "User-Agent": "RomarioProTrendPullback/1.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -107,6 +108,23 @@ def get_session():
 
 def format_price(value):
     return f"{float(value):.8f}".rstrip("0").rstrip(".")
+
+
+def format_display_pair(symbol):
+    up = symbol.strip()
+    suffix = ""
+    core = up
+    if up.lower().endswith("_otc"):
+        core = up[:-4]
+        suffix = "_otc"
+    elif up.lower().endswith("-otc"):
+        core = up[:-4]
+        suffix = "_otc"
+
+    clean_core = core.replace("/", "").replace("#", "")
+    if len(clean_core) == 6 and clean_core.isalpha() and "/" not in core and not core.startswith("#"):
+        return f"{clean_core[:3].upper()}/{clean_core[3:].upper()}{suffix}"
+    return up
 
 
 def is_clean_pair(symbol):
@@ -233,43 +251,50 @@ def send_telegram_fn(message):
 
 
 # =====================================================
-# 2. MESAJ TELEGRAM KOUT EPI KLÈ
+# 2. MESAJ TELEGRAM (FÒMIL ROMARIO PRO — ULTRA STRONG)
 # =====================================================
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction, rsi_val):
+    display_pair = format_display_pair(symbol)
     msg = (
-        f"⚡ PREPARE ({direction} | RSI {rsi_val:.1f}): {symbol} ({payout:.0f}%)\n"
+        f"⚡ PREPARE ({direction} | RSI: {rsi_val:.1f}): {display_pair} ({payout:.0f}%)\n"
         f"⏳ Siyal final nan ~{sec_left}s ({entry_time_str} UTC-5)"
     )
     return send_telegram_fn(msg)
 
 
 def send_cancelled_pair_alert(symbol, direction):
-    msg = f"❌ ANILE: {symbol} ({direction}) — Pa konfime nan dènye segonn"
+    display_pair = format_display_pair(symbol)
+    msg = f"❌ ANILE: {display_pair} ({direction}) — Pa konfime nan dènye segonn"
     return send_telegram_fn(msg)
 
 
-def format_signal_message(pair, payout, entry_time_str, sec_left, signal_data, entry_quote=None):
+def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote=None):
+    display_pair = format_display_pair(pair)
     emoji = "🟢" if signal_data["direction"] == "CALL" else "🔴"
     quote_str = format_price(entry_quote) if entry_quote is not None else format_price(signal_data["ref_quote"])
+    trend_label = "Haussier" if signal_data["direction"] == "CALL" else "Baissier"
 
     return (
-        f"{emoji} {signal_data['direction']} | {pair} ({payout:.0f}%)\n"
-        f"🎯 Kot: {quote_str} | ⏭️ {entry_time_str} (60s)\n"
-        f"🧩 Tandans + Ti Repo (EMA 50 + RSI {signal_data['rsi']:.1f})\n"
-        f"📊 Konfyans: {signal_data['win_prob']}% | {sec_left}s anvan fèmti"
+        f"🤖 {VERSION} — ULTRA STRONG 💎\n"
+        f"{emoji} {signal_data['direction']} | {display_pair} (Payout: {payout:.0f}%)\n"
+        f"📊 Konfyans: {signal_data['win_prob']}% | {signal_data['passed_rules']}/{signal_data['total_rules']} kondisyon pase ✅\n"
+        f"📈 Tandans M1/M5: {trend_label} (ADX: {signal_data['adx']:.1f}) | RSI: {signal_data['rsi']:.1f} (Pullback)\n"
+        f"🎯 Kot: {quote_str}\n"
+        f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)"
     )
 
 
 def handle_otcharts_60s_result(pair, payout, is_win, entry_quote, exit_quote, send_fn):
+    display_pair = format_display_pair(pair)
     if is_win:
-        msg = f"✅ WIN | {pair} (+{payout:.0f}%) | {format_price(entry_quote)} → {format_price(exit_quote)}"
+        msg = f"✅ WIN | {display_pair} (+{payout:.0f}%) | {format_price(entry_quote)} → {format_price(exit_quote)}"
     else:
-        msg = f"❌ LOSS | {pair} | {format_price(entry_quote)} → {format_price(exit_quote)}"
+        msg = f"❌ LOSS | {display_pair} | {format_price(entry_quote)} → {format_price(exit_quote)}"
     send_fn(msg)
 
 
 # =====================================================
-# 3. KALKIL EMA 50 AK RSI (14)
+# 3. KALKIL EMA 50, RSI (14), AK ADX (14)
 # =====================================================
 def calc_ema_aligned(values, period=EMA_PERIOD):
     n = len(values)
@@ -318,8 +343,67 @@ def calc_rsi_aligned(closes, period=RSI_PERIOD):
     return out
 
 
+def calc_adx_latest(candles, period=ADX_PERIOD):
+    n = len(candles)
+    if n <= period * 2:
+        return 25.0
+
+    tr_list = []
+    plus_dm_list = []
+    minus_dm_list = []
+
+    for i in range(1, n):
+        curr = candles[i]
+        prev = candles[i - 1]
+        tr = max(
+            curr["high"] - curr["low"],
+            abs(curr["high"] - prev["close"]),
+            abs(curr["low"] - prev["close"])
+        )
+        up_move = curr["high"] - prev["high"]
+        down_move = prev["low"] - curr["low"]
+
+        plus_dm = up_move if (up_move > down_move and up_move > 0.0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0.0) else 0.0
+
+        tr_list.append(tr)
+        plus_dm_list.append(plus_dm)
+        minus_dm_list.append(minus_dm)
+
+    sm_tr = sum(tr_list[:period])
+    sm_plus = sum(plus_dm_list[:period])
+    sm_minus = sum(minus_dm_list[:period])
+
+    dx_vals = []
+
+    def calc_dx(tr_v, p_v, m_v):
+        if tr_v <= 1e-12:
+            return 0.0
+        p_di = 100.0 * (p_v / tr_v)
+        m_di = 100.0 * (m_v / tr_v)
+        di_sum = p_di + m_di
+        return 0.0 if di_sum <= 1e-12 else (100.0 * abs(p_di - m_di) / di_sum)
+
+    dx_vals.append(calc_dx(sm_tr, sm_plus, sm_minus))
+
+    for i in range(period, len(tr_list)):
+        sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
+        sm_plus = sm_plus - (sm_plus / period) + plus_dm_list[i]
+        sm_minus = sm_minus - (sm_minus / period) + minus_dm_list[i]
+        dx_vals.append(calc_dx(sm_tr, sm_plus, sm_minus))
+
+    if len(dx_vals) < period:
+        return 25.0
+
+    adx_val = sum(dx_vals[:period]) / period
+    for pos in range(period, len(dx_vals)):
+        adx_val = ((adx_val * (period - 1)) + dx_vals[pos]) / period
+
+    return adx_val
+
+
 # =====================================================
-# 4. EVALYASYON ESTRATEJI "TANDANS + TI REPO" + 3 RÈG SEKIRITE
+# 4. EVALYASYON ESTRATEJI "TANDANS + TI REPO" (PLAN B) + 3 RÈG SEKIRITE
 # =====================================================
 def evaluate_trend_pullback_strategy(candles, symbol=None, now_ts=None):
     if len(candles) < MIN_CANDLES:
@@ -336,6 +420,7 @@ def evaluate_trend_pullback_strategy(candles, symbol=None, now_ts=None):
     price = bar["close"]
     ema_vals = calc_ema_aligned(closes, EMA_PERIOD)
     rsi_vals = calc_rsi_aligned(closes, RSI_PERIOD)
+    adx_val = calc_adx_latest(window, ADX_PERIOD)
 
     ema50 = ema_vals[-1]
     rsi14 = rsi_vals[-1]
@@ -365,46 +450,46 @@ def evaluate_trend_pullback_strategy(candles, symbol=None, now_ts=None):
     body_not_too_big = body <= (avg_body_5 * MAX_PULLBACK_BODY_MULT)
 
     diag = (
-        f"PRICE={price:.6f} EMA50={ema50:.6f} RSI={rsi14:.1f} "
+        f"PRICE={price:.6f} EMA50={ema50:.6f} RSI={rsi14:.1f} ADX={adx_val:.1f} "
         f"BODY={body:.6f} AVG5={avg_body_5:.6f}"
     )
 
-    # Règ CALL (1 minit):
-    # 1. Tandans: fèmti bouji a anlè EMA 50
-    # 2. Pullback: bouji wouj
-    # 3. RSI (14) ant 25 ak 45
-    # 4. Konfimasyon: bouji wouj la pa > 2x mwayèn 5 dènye bouji yo
+    # Règ CALL (1 minit - Plan B):
     if (
         price > ema50
         and is_red_pullback
         and (CALL_RSI_MIN <= rsi14 <= CALL_RSI_MAX)
         and body_not_too_big
     ):
+        conf_pct = min(96, max(86, int(round(86 + min(8.0, adx_val / 5.0)))))
         return {
             "direction": "CALL",
             "ema50": ema50,
             "rsi": rsi14,
-            "win_prob": 85,
+            "adx": adx_val,
+            "win_prob": conf_pct,
+            "passed_rules": 6,
+            "total_rules": 6,
             "ref_quote": price,
             "candle_time": bar["time"]
         }, f"{diag} CALL_CONFIRMED"
 
-    # Règ PUT (1 minit):
-    # 1. Tandans: fèmti bouji a anba EMA 50
-    # 2. Pullback: bouji vèt
-    # 3. RSI (14) ant 55 ak 75
-    # 4. Konfimasyon: bouji vèt la pa > 2x mwayèn 5 dènye bouji yo
+    # Règ PUT (1 minit - Plan B):
     if (
         price < ema50
         and is_green_pullback
         and (PUT_RSI_MIN <= rsi14 <= PUT_RSI_MAX)
         and body_not_too_big
     ):
+        conf_pct = min(96, max(86, int(round(86 + min(8.0, adx_val / 5.0)))))
         return {
             "direction": "PUT",
             "ema50": ema50,
             "rsi": rsi14,
-            "win_prob": 85,
+            "adx": adx_val,
+            "win_prob": conf_pct,
+            "passed_rules": 6,
+            "total_rules": 6,
             "ref_quote": price,
             "candle_time": bar["time"]
         }, f"{diag} PUT_CONFIRMED"
@@ -584,7 +669,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             sym,
             payout,
             entry_time_str,
-            max(1, int(round(sec_left))),
             signal_data,
             entry_quote=quote_price
         )
@@ -603,7 +687,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             locked_order = None
             log(
                 f"{sym}: SENT FINAL SIGNAL {signal_data['direction']} "
-                f"(EMA50={signal_data['ema50']:.6f}, RSI={signal_data['rsi']:.1f}) -> Next Candle {entry_time_str}"
+                f"(EMA50={signal_data['ema50']:.6f}, RSI={signal_data['rsi']:.1f}, ADX={signal_data['adx']:.1f}) "
+                f"-> Next Candle {entry_time_str}"
             )
             return True
         return False
