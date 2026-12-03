@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (ADX >= 23 + IMPULSE PULLBACK + S/R 20, M1 60s, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (ADX RISING + LOSS COOLDOWN 30M, M1 60s, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -45,7 +45,7 @@ SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 MAX_PULLBACK_BODY_MULT = 2.0    # Kò bouji a pa dwe > 2x mwayèn 5 dènye bouji yo
 DOJI_BODY_RATIO = 0.25          # Règ 1: Blokaj Doji / bouji twò piti
 EMA_TOUCH_BUFFER_RATIO = 0.15   # Règ 2: Distans minimòm ak liy EMA 50
-PAIR_COOLDOWN_SECONDS = 180     # Règ 3: Tann omwen 3 minit (180s) sou menm pè a
+LOSS_COOLDOWN_SECONDS = 1800    # Bloke yon pè pandan 30 minit (1800s) apre 1 LOSS
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 60
@@ -77,7 +77,9 @@ logging.basicConfig(
 )
 
 _thread_local = threading.local()
-_pair_last_signal_ts = {}
+
+sent_candles = {}      # Evite voye menm siyal la 2 fwa (egzanp CHF/JPY_otc)
+pair_cooldown = {}     # Bloke yon pè pandan 30 minit apre li ba ou 1 LOSS
 
 
 class StreamRateLimitError(Exception):
@@ -104,7 +106,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPullbackSR/4.0",
+            "User-Agent": "RomarioProPullbackSR/5.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -142,15 +144,25 @@ def compute_utc5_entry_timestamp(bar_time):
     return int(bar_time) + TIMEFRAME
 
 
-def is_pair_on_cooldown(symbol, now_ts):
-    last_ts = _pair_last_signal_ts.get(symbol)
-    if last_ts is None:
-        return False
-    return (now_ts - last_ts) < PAIR_COOLDOWN_SECONDS
+def can_send_signal(pair, next_candle_time, commit=False):
+    now = time.time()
+
+    # 1. Verifye si pè a nan pòz 30 minit apre yon pèt
+    if pair in pair_cooldown and now < pair_cooldown[pair]:
+        return False, "pair_in_cooldown_30m"
+
+    # 2. Verifye si li te deja voye siyal pou menm minit/bouji sa a
+    if sent_candles.get(pair) == next_candle_time:
+        return False, "duplicate_candle_blocked"
+
+    if commit:
+        sent_candles[pair] = next_candle_time
+    return True, "ok"
 
 
-def mark_pair_signal_sent(symbol, now_ts):
-    _pair_last_signal_ts[symbol] = now_ts
+# Lè yon trade fini LOSS, rele ti liy sa a pou bloke pè sa a 30 minit (1800 segonn):
+def register_loss(pair):
+    pair_cooldown[pair] = time.time() + LOSS_COOLDOWN_SECONDS
 
 
 def api_get(path, params=None, stream=False):
@@ -290,6 +302,7 @@ def handle_otcharts_60s_result(pair, payout, is_win, entry_quote, exit_quote, se
     if is_win:
         msg = f"✅ WIN | {display_pair} (+{payout:.0f}%) | {format_price(entry_quote)} → {format_price(exit_quote)}"
     else:
+        register_loss(pair)
         msg = f"❌ LOSS | {display_pair} | {format_price(entry_quote)} → {format_price(exit_quote)}"
     send_fn(msg)
 
@@ -344,10 +357,11 @@ def calc_rsi_aligned(closes, period=RSI_PERIOD):
     return out
 
 
-def calc_adx_latest(candles, period=ADX_PERIOD):
+def calc_adx_series(candles, period=ADX_PERIOD):
     n = len(candles)
+    out = [None] * n
     if n <= period * 2:
-        return None
+        return out
 
     tr_list = []
     plus_dm_list = []
@@ -376,6 +390,7 @@ def calc_adx_latest(candles, period=ADX_PERIOD):
     sm_minus = sum(minus_dm_list[:period])
 
     dx_vals = []
+    dx_indices = []
 
     def calc_dx(tr_v, p_v, m_v):
         if tr_v <= 1e-12:
@@ -386,45 +401,49 @@ def calc_adx_latest(candles, period=ADX_PERIOD):
         return 0.0 if di_sum <= 1e-12 else (100.0 * abs(p_di - m_di) / di_sum)
 
     dx_vals.append(calc_dx(sm_tr, sm_plus, sm_minus))
+    dx_indices.append(period)
 
     for i in range(period, len(tr_list)):
         sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
         sm_plus = sm_plus - (sm_plus / period) + plus_dm_list[i]
         sm_minus = sm_minus - (sm_minus / period) + minus_dm_list[i]
         dx_vals.append(calc_dx(sm_tr, sm_plus, sm_minus))
+        dx_indices.append(i + 1)
 
     if len(dx_vals) < period:
-        return None
+        return out
 
     adx_val = sum(dx_vals[:period]) / period
+    out[dx_indices[period - 1]] = adx_val
     for pos in range(period, len(dx_vals)):
         adx_val = ((adx_val * (period - 1)) + dx_vals[pos]) / period
+        out[dx_indices[pos]] = adx_val
 
-    return adx_val
+    return out
 
 
 # =====================================================
-# 4. EVALYASYON PULLBACK + S/R 20 + IMPULSE + 3 RÈG SEKIRITE
+# 4. EVALYASYON PULLBACK + S/R 20 + ADX RISING + 3 RÈG SEKIRITE
 # =====================================================
-def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
+def check_pullback_setup(candles, rsi, adx, ema50, prev_adx=None, symbol=None, next_candle_time=None):
     """
     Verifye Pullback + Support/Resistance (20 dènye bouji yo) + Mouvman anvan Pullback la
-    pou evite mache mou, mache ping-pong, ak antre nan fon/plafon.
+    + ADX k ap monte pou evite mache mou, tandans k ap febli, mache ping-pong, ak fon/plafon.
     """
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
 
-    # Règ 3: Limit Siyal (Anti-Spam — 3 minit sou menm pè a)
-    if symbol is not None and now_ts is not None and is_pair_on_cooldown(symbol, now_ts):
-        rem = int(max(1, PAIR_COOLDOWN_SECONDS - (now_ts - _pair_last_signal_ts[symbol])))
-        return None, f"cooldown_active ({rem}s_left)"
+    if symbol is not None and next_candle_time is not None:
+        allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
+        if not allowed:
+            return None, reason
 
     if rsi is None or adx is None or ema50 is None:
         return None, "indicators_unavailable"
 
-    # 1. Bloke tout mache mou (< 23.0)
-    if adx < ADX_MIN:
-        return None, f"adx_too_low_{adx:.1f}"
+    # Bloke si ADX twò ba OUBYEN si tandans lan ap pèdi fòs (ADX ap desann)
+    if adx < ADX_MIN or (prev_adx is not None and adx <= prev_adx):
+        return None, f"adx_weak_or_falling (adx={adx:.1f}, prev_adx={prev_adx if prev_adx is not None else 0.0:.1f})"
 
     window = candles[-100:] if len(candles) >= 100 else candles
     if len(window) < max(SR_LOOKBACK + 2, 5):
@@ -441,11 +460,10 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
     resistance_zone = highest_20 - (price_range * SR_MARGIN_RATIO)
     support_zone = lowest_20 + (price_range * SR_MARGIN_RATIO)
 
-    # 2. Verifye ke te gen yon VRÈ mouvman anvan pullback la (pa yon mache ping-pong)
-    c_minus_1 = window[-1]  # Bouji aktyèl k ap fòme a
-    c_minus_2 = window[-2]  # Dènye bouji ki fèmen an (Pullback la)
-    c_minus_3 = window[-3]  # Bouji anvan l lan
-    c_minus_4 = window[-4]  # 2 bouji anvan l lan
+    c_minus_1 = window[-1]
+    c_minus_2 = window[-2]
+    c_minus_3 = window[-3]
+    c_minus_4 = window[-4]
     price = c_minus_1["close"]
 
     prev_5 = window[-7:-2] if len(window) >= 7 else window[-6:-1]
@@ -468,14 +486,12 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
     if curr_body > (avg_body_5 * MAX_PULLBACK_BODY_MULT):
         return None, f"oversized_candle (body={curr_body:.6f}, max={avg_body_5 * MAX_PULLBACK_BODY_MULT:.6f})"
 
-    # Pou CALL: bouji -2 te wouj (pullback), MEN bouji -3 AK -4 te VÈT (vrè monte anvan)
     valid_uptrend_pullback = (
         (c_minus_2["close"] < c_minus_2["open"]) and
         (c_minus_3["close"] > c_minus_3["open"]) and
         (c_minus_4["close"] > c_minus_4["open"])
     )
 
-    # Pou PUT: bouji -2 te vèt (pullback), MEN bouji -3 AK -4 te WOUJ (vrè desann anvan)
     valid_downtrend_pullback = (
         (c_minus_2["close"] > c_minus_2["open"]) and
         (c_minus_3["close"] < c_minus_3["open"]) and
@@ -545,7 +561,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
     return None, f"{diag} no_pullback_setup"
 
 
-def evaluate_candles_pullback(candles, symbol=None, now_ts=None):
+def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
 
@@ -553,15 +569,19 @@ def evaluate_candles_pullback(candles, symbol=None, now_ts=None):
     closes = [c["close"] for c in window]
     ema_vals = calc_ema_aligned(closes, EMA_PERIOD)
     rsi_vals = calc_rsi_aligned(closes, RSI_PERIOD)
-    adx_val = calc_adx_latest(window, ADX_PERIOD)
+    adx_series = calc_adx_series(window, ADX_PERIOD)
+
+    adx_val = adx_series[-1]
+    prev_adx_val = adx_series[-2] if len(adx_series) >= 2 else None
 
     return check_pullback_setup(
         window,
         rsi=rsi_vals[-1],
         adx=adx_val,
         ema50=ema_vals[-1],
+        prev_adx=prev_adx_val,
         symbol=symbol,
-        now_ts=now_ts
+        next_candle_time=next_candle_time
     )
 
 
@@ -590,7 +610,8 @@ def score_setup_quality(candles):
         score += 60.0
 
     window = candles[-80:] if len(candles) >= 80 else candles
-    adx_val = calc_adx_latest(window, ADX_PERIOD)
+    adx_series = calc_adx_series(window, ADX_PERIOD)
+    adx_val = adx_series[-1]
     if adx_val is not None and adx_val >= ADX_MIN:
         score += min(20.0, adx_val - ADX_MIN + 5.0)
 
@@ -713,11 +734,16 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     active_trade = None
     event_name = ""
 
-    def emit_final_signal(sym, bar_time, quote_price, sec_left, signal_data, now_ts):
+    def emit_final_signal(sym, bar_time, quote_price, sec_left, signal_data):
         nonlocal signals_sent, active_trade, locked_order
         payout = payout_map.get(sym, MIN_PAYOUT)
         entry_ts = compute_utc5_entry_timestamp(bar_time)
         entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
+
+        allowed, reason = can_send_signal(sym, entry_ts, commit=False)
+        if not allowed:
+            log(f"{sym}: Signal blocked ({reason}) for {entry_time_str}.")
+            return False
 
         if locked_order is None or not locked_order.get("pre_alert_sent"):
             send_pre_signal_pair_alert(
@@ -738,7 +764,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             entry_quote=quote_price
         )
         if send_telegram_fn(msg):
-            mark_pair_signal_sent(sym, now_ts)
+            can_send_signal(sym, entry_ts, commit=True)
             signals_sent += 1
             active_trade = {
                 "symbol": sym,
@@ -867,9 +893,14 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
                 if locked_order is not None and locked_order["symbol"] == symbol and locked_order["bar_time"] == clean_bar["time"]:
                     closed_window = histories[symbol][-CANDLE_LIMIT:]
-                    sig_closed, diag_closed = evaluate_candles_pullback(closed_window, symbol=symbol, now_ts=now)
+                    next_candle_ts = compute_utc5_entry_timestamp(clean_bar["time"])
+                    sig_closed, diag_closed = evaluate_candles_pullback(
+                        closed_window,
+                        symbol=symbol,
+                        next_candle_time=next_candle_ts
+                    )
                     if sig_closed:
-                        if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], 1, sig_closed, now):
+                        if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], 1, sig_closed):
                             active_trade["entry_price"] = price
                     else:
                         log(f"{symbol}: Cancelled at bar close ({diag_closed}).")
@@ -896,10 +927,14 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     staged_setups[symbol] = now
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
-                        signal_data, diag = evaluate_candles_pullback(window, symbol=symbol, now_ts=now)
+                        entry_ts = compute_utc5_entry_timestamp(current["time"])
+                        signal_data, diag = evaluate_candles_pullback(
+                            window,
+                            symbol=symbol,
+                            next_candle_time=entry_ts
+                        )
                         log(f"{symbol} ({int(max(1, seconds_left_in_bar))}s): {diag}")
                         if signal_data:
-                            entry_ts = compute_utc5_entry_timestamp(current["time"])
                             entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
                             sec_left = max(1, int(round(seconds_left_in_bar)))
                             payout = payout_map.get(symbol, MIN_PAYOUT)
@@ -931,10 +966,15 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
-                    signal_data, diag = evaluate_candles_pullback(window, symbol=symbol, now_ts=now)
+                    entry_ts = compute_utc5_entry_timestamp(current["time"])
+                    signal_data, diag = evaluate_candles_pullback(
+                        window,
+                        symbol=symbol,
+                        next_candle_time=entry_ts
+                    )
                     if signal_data:
                         current["final_verified"] = True
-                        emit_final_signal(symbol, current["time"], price, seconds_left_in_bar, signal_data, now)
+                        emit_final_signal(symbol, current["time"], price, seconds_left_in_bar, signal_data)
                     elif seconds_left_in_bar <= 1.0:
                         current["final_verified"] = True
                         if locked_order is not None and locked_order["symbol"] == symbol:
