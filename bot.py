@@ -32,11 +32,11 @@ EMA_PERIOD = 50
 RSI_PERIOD = 14
 ADX_PERIOD = 14
 
-CALL_RSI_MIN = 27.0
-CALL_RSI_MAX = 50.0
+CALL_RSI_MIN = 28.50
+CALL_RSI_MAX = 50.50
 
-PUT_RSI_MIN = 50.0
-PUT_RSI_MAX = 72.0
+PUT_RSI_MIN = 49.50
+PUT_RSI_MAX = 71.50
 
 MAX_PULLBACK_BODY_MULT = 2.0    # Kò bouji ti repo a pa dwe > 2x mwayèn 5 dènye bouji yo
 DOJI_BODY_RATIO = 0.25          # Règ 1: Blokaj Doji / bouji twò piti
