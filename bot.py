@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (PULLBACK + S/R 20 M1 60s, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (ADX >= 23 + IMPULSE PULLBACK + S/R 20, M1 60s, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -38,7 +38,7 @@ CALL_RSI_MAX = 66.0
 PUT_RSI_MIN = 34.0
 PUT_RSI_MAX = 58.0
 
-ADX_MIN = 22.0
+ADX_MIN = 23.0                  # Bloke tout mache mou (< 23.0)
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 
@@ -104,7 +104,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPullbackSR/3.0",
+            "User-Agent": "RomarioProPullbackSR/4.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -404,12 +404,12 @@ def calc_adx_latest(candles, period=ADX_PERIOD):
 
 
 # =====================================================
-# 4. EVALYASYON PULLBACK + S/R 20 BOUJI + 3 RÈG SEKIRITE
+# 4. EVALYASYON PULLBACK + S/R 20 + IMPULSE + 3 RÈG SEKIRITE
 # =====================================================
 def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
     """
-    Verifye Pullback + Support/Resistance (20 dènye bouji yo)
-    pou evite vann nan fon (Support) oswa achte nan plafon (Resistance).
+    Verifye Pullback + Support/Resistance (20 dènye bouji yo) + Mouvman anvan Pullback la
+    pou evite mache mou, mache ping-pong, ak antre nan fon/plafon.
     """
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
@@ -422,14 +422,15 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
     if rsi is None or adx is None or ema50 is None:
         return None, "indicators_unavailable"
 
+    # 1. Bloke tout mache mou (< 23.0)
     if adx < ADX_MIN:
-        return None, f"low_adx (adx={adx:.1f})"
+        return None, f"adx_too_low_{adx:.1f}"
 
     window = candles[-100:] if len(candles) >= 100 else candles
-    if len(window) < SR_LOOKBACK + 2:
+    if len(window) < max(SR_LOOKBACK + 2, 5):
         return None, "not_enough_sr_candles"
 
-    # 1. Kalkile Plafon (Highest High) ak Planche (Lowest Low) 20 dènye bouji yo
+    # Kalkile Plafon (Highest High) ak Planche (Lowest Low) 20 dènye bouji yo
     recent_20 = window[-(SR_LOOKBACK + 1):-1]
     highest_20 = max(c["high"] for c in recent_20)
     lowest_20 = min(c["low"] for c in recent_20)
@@ -437,41 +438,52 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
     if price_range <= 1e-12:
         return None, "flat_range_20"
 
-    # Majes sekirite 15% (pou pa kole twò pre plafon oswa planche a)
     resistance_zone = highest_20 - (price_range * SR_MARGIN_RATIO)
     support_zone = lowest_20 + (price_range * SR_MARGIN_RATIO)
 
-    # 2. Done bouji aktyèl la (-1) ak dènye bouji ki fèmen an (-2)
-    prev_candle = window[-2]
-    curr_candle = window[-1]
-    price = curr_candle["close"]
+    # 2. Verifye ke te gen yon VRÈ mouvman anvan pullback la (pa yon mache ping-pong)
+    c_minus_1 = window[-1]  # Bouji aktyèl k ap fòme a
+    c_minus_2 = window[-2]  # Dènye bouji ki fèmen an (Pullback la)
+    c_minus_3 = window[-3]  # Bouji anvan l lan
+    c_minus_4 = window[-4]  # 2 bouji anvan l lan
+    price = c_minus_1["close"]
 
     prev_5 = window[-7:-2] if len(window) >= 7 else window[-6:-1]
     if len(prev_5) < 5:
         return None, "not_enough_prev_5_candles"
 
     avg_body_5 = sum(abs(c["close"] - c["open"]) for c in prev_5) / 5.0
-    curr_body = abs(curr_candle["close"] - curr_candle["open"])
+    curr_body = abs(c_minus_1["close"] - c_minus_1["open"])
 
     # Règ 1: Mache Plat (Doji / Ti bouji)
     if curr_body <= 1e-12 or avg_body_5 <= 1e-12 or curr_body < (avg_body_5 * DOJI_BODY_RATIO):
         return None, f"doji_or_flat_candle (body={curr_body:.6f}, avg5={avg_body_5:.6f})"
 
     # Règ 2: Distans ak EMA 50 (pa touche oswa koupe liy EMA 50 la)
-    touches_or_crosses_ema = (curr_candle["low"] <= ema50 <= curr_candle["high"])
+    touches_or_crosses_ema = (c_minus_1["low"] <= ema50 <= c_minus_1["high"])
     min_dist_from_ema = avg_body_5 * EMA_TOUCH_BUFFER_RATIO
     if touches_or_crosses_ema or abs(price - ema50) < min_dist_from_ema:
         return None, f"too_close_or_touching_ema50 (price={price:.6f}, ema50={ema50:.6f}, rsi={rsi:.1f})"
 
-    # Pa kite yon bouji ki twò gwo pase 2x mwayèn 5 dènye bouji yo pase
     if curr_body > (avg_body_5 * MAX_PULLBACK_BODY_MULT):
         return None, f"oversized_candle (body={curr_body:.6f}, max={avg_body_5 * MAX_PULLBACK_BODY_MULT:.6f})"
 
-    prev_is_red = prev_candle["close"] < prev_candle["open"]
-    prev_is_green = prev_candle["close"] > prev_candle["open"]
+    # Pou CALL: bouji -2 te wouj (pullback), MEN bouji -3 AK -4 te VÈT (vrè monte anvan)
+    valid_uptrend_pullback = (
+        (c_minus_2["close"] < c_minus_2["open"]) and
+        (c_minus_3["close"] > c_minus_3["open"]) and
+        (c_minus_4["close"] > c_minus_4["open"])
+    )
 
-    curr_wick_down = (min(curr_candle["open"], curr_candle["close"]) - curr_candle["low"]) > 0
-    curr_wick_up = (curr_candle["high"] - max(curr_candle["open"], curr_candle["close"])) > 0
+    # Pou PUT: bouji -2 te vèt (pullback), MEN bouji -3 AK -4 te WOUJ (vrè desann anvan)
+    valid_downtrend_pullback = (
+        (c_minus_2["close"] > c_minus_2["open"]) and
+        (c_minus_3["close"] < c_minus_3["open"]) and
+        (c_minus_4["close"] < c_minus_4["open"])
+    )
+
+    curr_wick_down = (min(c_minus_1["open"], c_minus_1["close"]) - c_minus_1["low"]) > 0
+    curr_wick_up = (c_minus_1["high"] - max(c_minus_1["open"], c_minus_1["close"])) > 0
 
     diag = (
         f"PRICE={price:.6f} EMA50={ema50:.6f} RSI={rsi:.1f} ADX={adx:.1f} "
@@ -483,7 +495,12 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
         if price >= resistance_zone:
             return None, f"{diag} blocked_at_resistance"
 
-        if prev_is_red or (curr_wick_down and curr_candle["close"] > curr_candle["open"]):
+        if valid_uptrend_pullback or (
+            (c_minus_3["close"] > c_minus_3["open"]) and
+            (c_minus_4["close"] > c_minus_4["open"]) and
+            curr_wick_down and
+            (c_minus_1["close"] > c_minus_1["open"])
+        ):
             conf_pct = min(96, max(86, int(round(86 + min(8.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "CALL",
@@ -496,7 +513,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
                 "passed_rules": 6,
                 "total_rules": 6,
                 "ref_quote": price,
-                "candle_time": curr_candle["time"]
+                "candle_time": c_minus_1["time"]
             }, f"{diag} valid_pullback_call"
 
     # --- KONDISYON POU PUT ---
@@ -504,7 +521,12 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
         if price <= support_zone:
             return None, f"{diag} blocked_at_support"
 
-        if prev_is_green or (curr_wick_up and curr_candle["close"] < curr_candle["open"]):
+        if valid_downtrend_pullback or (
+            (c_minus_3["close"] < c_minus_3["open"]) and
+            (c_minus_4["close"] < c_minus_4["open"]) and
+            curr_wick_up and
+            (c_minus_1["close"] < c_minus_1["open"])
+        ):
             conf_pct = min(96, max(86, int(round(86 + min(8.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "PUT",
@@ -517,7 +539,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None):
                 "passed_rules": 6,
                 "total_rules": 6,
                 "ref_quote": price,
-                "candle_time": curr_candle["time"]
+                "candle_time": c_minus_1["time"]
             }, f"{diag} valid_pullback_put"
 
     return None, f"{diag} no_pullback_setup"
