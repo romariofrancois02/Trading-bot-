@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT CONFIG - ROMARIO PRO (ADX >= 21 + RESCAN 180s + SR 8%, M1 60s, UTC-5)
+# 1. PARAMÈT CONFIG - ROMARIO PRO (FIX c_minus_1 + RESCAN 180s, M1 60s, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -38,7 +38,7 @@ CALL_RSI_MAX = 66.0
 PUT_RSI_MIN = 34.0
 PUT_RSI_MAX = 58.0
 
-ADX_MIN = 21.0                  # Pèmèt mouvman ki fèk ap demarre (tankou EURNZD a 20.5 -> 21.0)
+ADX_MIN = 21.0                  # Pèmèt mouvman ki fèk ap demarre
 ADX_FALL_TOLERANCE = 1.5        # Tolerans 1.5 pwen pandan pullback la
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN = 0.08                # 8% marge pou Support & Resistance
@@ -80,8 +80,8 @@ logging.basicConfig(
 
 _thread_local = threading.local()
 
-sent_candles = {}       # Evite doub mesaj (menm bouji 2 fwa)
-pair_cooldown = {}      # Bloke yon pè 30 minit apre li ba ou 1 LOSS
+sent_candles = {}           # Evite doub mesaj (menm bouji 2 fwa)
+pair_cooldown = {}          # Bloke yon pè 30 minit apre li ba ou 1 LOSS
 last_scan_time = time.time()  # Revèy pou wotasyon pè yo
 
 
@@ -109,7 +109,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPullbackSR/7.0",
+            "User-Agent": "RomarioProPullbackSR/8.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -168,11 +168,9 @@ def should_rescan_pairs(has_recent_signal=False):
 def can_send_signal(pair, next_candle_time, commit=False):
     now = time.time()
 
-    # Verifye si pè a nan pòz 30 minit apre yon pèt
     if pair in pair_cooldown and now < pair_cooldown[pair]:
         return False, "pair_in_cooldown_30m"
 
-    # Verifye si li te deja voye siyal pou menm bouji sa a
     if sent_candles.get(pair) == next_candle_time:
         return False, "duplicate_candle_blocked"
 
@@ -471,6 +469,13 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
     if len(window) < max(SR_LOOKBACK + 2, 5):
         return None, "not_enough_sr_candles"
 
+    # Done bouji yo (toujou defini c_minus_1 anvan tout kalkil bouji)
+    c_minus_1 = window[-1]      # Bouji aktyèl k ap fòme a (df.iloc[-1])
+    c_minus_2 = window[-2]      # Dènye bouji ki fèk fèmen an (Pullback la)
+    c_minus_3 = window[-3]      # Bouji anvan l lan
+    c_minus_4 = window[-4]      # 2 bouji anvan l lan
+    price = c_minus_1["close"]
+
     # 2. Kalkile Plafon (RES) ak Planche (SUP) 20 dènye bouji yo (Marge 8%)
     recent_20 = window[-(SR_LOOKBACK + 1):-1]
     highest_20 = max(c["high"] for c in recent_20)
@@ -481,13 +486,6 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
 
     resistance_zone = highest_20 - (price_range * SR_MARGIN)
     support_zone = lowest_20 + (price_range * SR_MARGIN)
-
-    # 3. Done bouji yo
-    curr_candle = window[-1]    # Bouji aktyèl k ap fòme a
-    c_minus_2 = window[-2]      # Dènye bouji ki fèk fèmen an (Pullback la)
-    c_minus_3 = window[-3]      # Bouji anvan l lan
-    c_minus_4 = window[-4]      # 2 bouji anvan l lan
-    price = curr_candle["close"]
 
     prev_5 = window[-7:-2] if len(window) >= 7 else window[-6:-1]
     if len(prev_5) < 5:
@@ -501,7 +499,7 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
         return None, f"doji_or_flat_candle (body={curr_body:.6f}, avg5={avg_body_5:.6f})"
 
     # Règ 2: Distans minimòm ak liy EMA 50
-    touches_or_crosses_ema = (curr_candle["low"] <= ema50 <= curr_candle["high"])
+    touches_or_crosses_ema = (c_minus_1["low"] <= ema50 <= c_minus_1["high"])
     min_dist_from_ema = avg_body_5 * EMA_TOUCH_BUFFER_RATIO
     if touches_or_crosses_ema or abs(price - ema50) < min_dist_from_ema:
         return None, f"too_close_or_touching_ema50 (price={price:.6f}, ema50={ema50:.6f}, rsi={rsi:.1f})"
@@ -523,8 +521,8 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
     )
 
     # Tcheke mèch rejè nan bouji aktyèl la
-    curr_wick_down = (min(curr_candle["open"], curr_candle["close"]) - curr_candle["low"]) > 0
-    curr_wick_up = (curr_candle["high"] - max(curr_candle["open"], curr_candle["close"])) > 0
+    curr_wick_down = (min(c_minus_1["open"], c_minus_1["close"]) - c_minus_1["low"]) > 0
+    curr_wick_up = (c_minus_1["high"] - max(c_minus_1["open"], c_minus_1["close"])) > 0
 
     diag = (
         f"PRICE={price:.6f} EMA50={ema50:.6f} RSI={rsi:.1f} ADX={adx:.1f} "
@@ -536,7 +534,7 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
         if price >= resistance_zone:
             return None, f"{diag} blocked_at_resistance"
 
-        if valid_uptrend_pullback or (curr_wick_down and curr_candle["close"] > curr_candle["open"]):
+        if valid_uptrend_pullback or (curr_wick_down and c_minus_1["close"] > c_minus_1["open"]):
             conf_pct = min(96, max(86, int(round(86 + min(8.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "CALL",
@@ -549,7 +547,7 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
                 "passed_rules": 6,
                 "total_rules": 6,
                 "ref_quote": price,
-                "candle_time": curr_candle["time"]
+                "candle_time": c_minus_1["time"]
             }, f"{diag} valid_pullback_call"
 
     # --- KONDISYON POU PUT ---
@@ -557,7 +555,7 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
         if price <= support_zone:
             return None, f"{diag} blocked_at_support"
 
-        if valid_downtrend_pullback or (curr_wick_up and curr_candle["close"] < curr_candle["open"]):
+        if valid_downtrend_pullback or (curr_wick_up and c_minus_1["close"] < c_minus_1["open"]):
             conf_pct = min(96, max(86, int(round(86 + min(8.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "PUT",
@@ -570,7 +568,7 @@ def check_pullback_setup(candles, rsi, adx, prev_adx, ema50, symbol=None, next_c
                 "passed_rules": 6,
                 "total_rules": 6,
                 "ref_quote": price,
-                "candle_time": curr_candle["time"]
+                "candle_time": c_minus_1["time"]
             }, f"{diag} valid_pullback_put"
 
     return None, f"{diag} no_pullback_setup"
