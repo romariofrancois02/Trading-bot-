@@ -38,7 +38,7 @@ CALL_RSI_MAX = 66.0
 PUT_RSI_MIN = 34.0
 PUT_RSI_MAX = 58.0
 
-ADX_MIN = 23.0                  # Bloke tout mache mou (< 23.0)
+ADX_MIN = 24.0                  # Bloke tout mache mou (< 23.0)
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 
