@@ -105,7 +105,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPullbackEMA20/4.3",
+            "User-Agent": "RomarioProPullbackEMA20/4.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -479,7 +479,6 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
         f"SUP={support_zone:.6f} RES={resistance_zone:.6f}"
     )
 
-    # --- KONDISYON POU CALL ---
     if price > ema20 and price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
         if price >= resistance_zone:
             return None, f"{diag} blocked_at_resistance"
@@ -506,7 +505,6 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
                 "candle_time": c_minus_1["time"]
             }, f"{diag} valid_pullback_call"
 
-    # --- KONDISYON POU PUT ---
     if price < ema20 and price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
         if price <= support_zone:
             return None, f"{diag} blocked_at_support"
@@ -945,4 +943,104 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         if locked_order is not None and locked_order["symbol"] == symbol:
                             log(f"{symbol}: Cancelled at final check ({diag}).")
                             send_cancelled_pair_alert(symbol, locked_order["direction"])
-                            locked_
+                            locked_order = None
+
+    finally:
+        response.close()
+
+    return "stop" if signals_sent >= MAX_SIGNALS_PER_RUN else "reconnect"
+
+
+def fetch_eligible_with_retry(deadline):
+    while True:
+        try:
+            return get_eligible_symbols()
+        except Exception as e:
+            remaining = deadline - datetime.now(USER_TZ).timestamp()
+            if remaining <= 3.0:
+                raise
+            wait_sec = min(4.0, max(1.0, remaining - 1.0))
+            log(f"Symbols fetch failed ({e}). Retrying in {wait_sec:.1f}s...")
+            time.sleep(wait_sec)
+
+
+def main():
+    log(f"{VERSION} starting...")
+    if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        log("Credentials missing!")
+        sys.exit(1)
+
+    deadline = datetime.now(USER_TZ).timestamp() + MAX_WAIT_SECONDS
+
+    try:
+        eligible = fetch_eligible_with_retry(deadline)
+    except Exception as e:
+        log(f"Unable to load eligible symbols: {e}")
+        sys.exit(0)
+
+    if not eligible:
+        log(f"No clean pairs >= {MIN_PAYOUT:.0f}% open right now.")
+        sys.exit(0)
+
+    histories, ranked = download_all_histories(eligible)
+    if not ranked:
+        log("No candle history available.")
+        sys.exit(0)
+
+    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
+    top_pairs = ranked[:active_limit]
+    log("Scanning pairs: " + ", ".join(f"{x['symbol']}(score={x['setup_score']})" for x in top_pairs))
+
+    current_bars = {}
+
+    reconnects = 0
+    while datetime.now(USER_TZ).timestamp() < deadline:
+        stream_subset = ranked[:active_limit]
+        try:
+            status = run_live_stream(stream_subset, histories, current_bars, deadline)
+            if status in ("done", "stop"):
+                log(f"{VERSION} finished.")
+                sys.stdout.flush()
+                os._exit(0)
+            reconnects += 1
+            if reconnects > MAX_RECONNECTS:
+                break
+            rem = deadline - datetime.now(USER_TZ).timestamp()
+            wait_sec = min(7.0, max(2.0, rem))
+            log(f"Reconnecting in {wait_sec:.1f}s...")
+            time.sleep(wait_sec)
+        except StreamBadRequestError as e:
+            log(f"Stream error: {e}")
+            if active_limit > 1:
+                active_limit -= 1
+                time.sleep(1.5)
+                continue
+            break
+        except StreamRateLimitError as e:
+            reconnects += 1
+            if reconnects > MAX_RECONNECTS:
+                break
+            rem = deadline - datetime.now(USER_TZ).timestamp()
+            wait_sec = min(e.retry_after, max(0.0, rem))
+            if wait_sec <= 2:
+                break
+            log(f"Rate limit. Waiting {wait_sec:.1f}s...")
+            time.sleep(wait_sec)
+        except Exception as e:
+            log(f"Stream error: {e}")
+            reconnects += 1
+            if reconnects > MAX_RECONNECTS:
+                break
+            rem = deadline - datetime.now(USER_TZ).timestamp()
+            wait_sec = min(7.0, max(2.0, rem))
+            if wait_sec <= 1:
+                break
+            time.sleep(wait_sec)
+
+    log(f"{VERSION} finished.")
+    sys.stdout.flush()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
