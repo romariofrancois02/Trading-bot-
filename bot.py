@@ -32,6 +32,9 @@ EMA_PERIOD = 50
 RSI_PERIOD = 14
 ADX_PERIOD = 14
 
+EMA_FLAT_LOOKBACK = 6           # Kantite bouji pou tcheke si EMA 50 a plat
+EMA_FLAT_BODY_MULT = 0.25       # Si mouvman EMA 50 < 25% mwayèn kò 5 bouji -> konsolidasyon
+
 CALL_RSI_MIN = 42.0
 CALL_RSI_MAX = 66.0
 
@@ -452,9 +455,20 @@ def calc_confidence_pct(adx, rsi, direction):
 # =====================================================
 # 4. ESTRATEJI PULLBACK STRIK (San Fo Deklanchman Mèch)
 # =====================================================
-def check_pullback_setup(candles, rsi, prev_rsi, adx, prev_adx, ema50, confidence=100, symbol=None, next_candle_time=None):
+def check_pullback_setup(
+    candles,
+    rsi,
+    prev_rsi,
+    adx,
+    prev_adx,
+    ema50,
+    confidence=100,
+    symbol=None,
+    next_candle_time=None,
+    ema_series=None
+):
     """
-    Verifye Tandans Fò (ADX >= 29) + Vrè Pullback 3 Bouji + Direksyon RSI + Support/Resistance.
+    Verifye Tandans Fò (ADX >= 29) + Blokaj Konsolidasyon + Vrè Pullback 3 Bouji + Direksyon RSI + Support/Resistance.
     """
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
@@ -480,6 +494,20 @@ def check_pullback_setup(candles, rsi, prev_rsi, adx, prev_adx, ema50, confidenc
     if len(window) < max(SR_LOOKBACK + 2, 5):
         return None, "not_enough_sr_candles"
 
+    prev_5 = window[-7:-2] if len(window) >= 7 else window[-6:-1]
+    if len(prev_5) < 5:
+        return None, "not_enough_prev_5_candles"
+
+    avg_body_5 = sum(abs(c["close"] - c["open"]) for c in prev_5) / 5.0
+
+    # Blokaj konsolidasyon lè EMA 50 a plat
+    if ema_series and len(ema_series) > EMA_FLAT_LOOKBACK:
+        past_ema = ema_series[-(EMA_FLAT_LOOKBACK + 1)]
+        if past_ema is not None and avg_body_5 > 1e-12:
+            ema_slope_move = abs(ema50 - past_ema)
+            if ema_slope_move < (avg_body_5 * EMA_FLAT_BODY_MULT):
+                return None, "blocked_consolidation_flat_ema"
+
     # 2. Kalkile Plafon (RES) ak Planche (SUP) 20 dènye bouji yo
     recent_20 = window[-(SR_LOOKBACK + 1):-1]
     highest_20 = max(c["high"] for c in recent_20)
@@ -498,11 +526,6 @@ def check_pullback_setup(candles, rsi, prev_rsi, adx, prev_adx, ema50, confidenc
     c_minus_4 = window[-4]      # 2 bouji anvan l lan
     price = c_minus_1["close"]
 
-    prev_5 = window[-7:-2] if len(window) >= 7 else window[-6:-1]
-    if len(prev_5) < 5:
-        return None, "not_enough_prev_5_candles"
-
-    avg_body_5 = sum(abs(c["close"] - c["open"]) for c in prev_5) / 5.0
     curr_body = abs(c_minus_1["close"] - c_minus_1["open"])
 
     if curr_body <= 1e-12 or avg_body_5 <= 1e-12 or curr_body < (avg_body_5 * DOJI_BODY_RATIO):
@@ -618,7 +641,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         ema50=ema50_val,
         confidence=est_conf,
         symbol=symbol,
-        next_candle_time=next_candle_time
+        next_candle_time=next_candle_time,
+        ema_series=ema_vals
     )
 
 
