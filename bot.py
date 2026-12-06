@@ -12,7 +12,7 @@ from datetime import datetime, timezone, timedelta
 # =====================================================
 # 1. PARAMÈT CONFIG GLOBAL (M1, 60s, 92%+ PAYOUT, 1 SIYAL)
 # =====================================================
-VERSION = "ROMARIO PRO"
+VERSION = "ROMARIO PRO HYBRID"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -27,38 +27,29 @@ MAX_SIGNALS_PER_RUN = 1         # Yon sèl siyal pa kouri
 MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
 MAX_STREAM_PAIRS = 5            # Siveye jiska 5 pè sou /v1/stream
 
-# Chwazi ki estrateji ki aktif ("BOTH", "LEGACY", oswa "PULLBACK")
-ACTIVE_STRATEGY_MODE = os.getenv("STRATEGY_MODE", "BOTH").strip().upper()
+# --- PARAMÈT HYBRID (ANSYEN FILTÈ + 4 ESTRATEJI POC/LEVELS) ---
+MIN_STRATEGIES_PASS = 3         # Omwen 3/4 estrateji POC/Levels dwe dakò
+BLOCK_OPPOSITE_VOTES = True     # Si gen direksyon opoze nan 4 estrateji yo -> bloke
+ADX_MIN = 23.5                  # Filtè fòs tandans hybrid la
+CALL_RSI_MIN, CALL_RSI_MAX = 42.0, 64.5
+PUT_RSI_MIN, PUT_RSI_MAX = 34.0, 58.0
+MIN_EMA_GAP_RATIO = 0.0003      # Distans minimòm ant EMA 20 ak EMA 50
 
-# Paramèt Ansyen Estrateji (Auto Chart, Levels+, POC 30, POC 120)
-LEGACY_MIN_AGREEMENT = 3        # 3 estrateji sou 4 oblije dakò
-LEGACY_TOTAL_STRATEGIES = 4
-LEGACY_BLOCK_OPPOSITE = True    # Si gen yon estrateji ki bay direksyon opoze -> pa voye siyal
-
-# Paramèt Nouvo Estrateji (Pullback Strik M1 + Blokaj Konsolidasyon EMA 50)
+# Paramèt Endikatè & Kontwòl Mache
+EMA_FAST_PERIOD = 20
 EMA_PERIOD = 50
 RSI_PERIOD = 14
 ADX_PERIOD = 14
 
 EMA_FLAT_LOOKBACK = 6
 EMA_FLAT_BODY_MULT = 0.25
+FLAT_RANGE_LOOKBACK = 20
+MIN_MARKET_RANGE_RATIO = 0.0004
+MAX_WICK_TO_BODY_RATIO = 3.2
+MIN_CANDLE_BODY_RATIO = 0.25
+MAX_CANDLE_BODY_MULT = 2.0
 
-CALL_RSI_MIN = 42.0
-CALL_RSI_MAX = 66.0
-
-PUT_RSI_MIN = 34.0
-PUT_RSI_MAX = 58.0
-
-ADX_MIN = 29.0
-MIN_CONFIDENCE = 90
-ADX_FALL_TOLERANCE = 1.5
-SR_LOOKBACK = 20
-SR_MARGIN = 0.08
 RESCAN_INTERVAL = 180
-
-MAX_PULLBACK_BODY_MULT = 2.0
-DOJI_BODY_RATIO = 0.25
-EMA_TOUCH_BUFFER_RATIO = 0.15
 LOSS_COOLDOWN_SECONDS = 1800
 
 CANDLE_LIMIT = 150
@@ -121,7 +112,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProDualStrategy/11.0",
+            "User-Agent": "RomarioProHybrid/13.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -292,21 +283,20 @@ def send_telegram_fn(message):
 
 
 # =====================================================
-# MESAJ TELEGRAM (SEPARE PAR ESTRATEJI)
+# MESAJ TELEGRAM
 # =====================================================
-def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction, strategy_label, detail_str=""):
+def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction, rsi_val, passed_count):
     display_pair = format_display_pair(symbol)
-    extra = f" | {detail_str}" if detail_str else ""
     msg = (
-        f"⚡ PREPARE [{strategy_label}] ({direction}{extra}): {display_pair} ({payout:.0f}%)\n"
+        f"⚡ PREPARE HYBRID ({direction} | {passed_count}/4 | RSI: {rsi_val:.1f}): {display_pair} ({payout:.0f}%)\n"
         f"⏳ Siyal final nan ~{sec_left}s ({entry_time_str} UTC-5)"
     )
     return send_telegram_fn(msg)
 
 
-def send_cancelled_pair_alert(symbol, direction, strategy_label):
+def send_cancelled_pair_alert(symbol, direction):
     display_pair = format_display_pair(symbol)
-    msg = f"❌ ANILE [{strategy_label}]: {display_pair} ({direction}) — Pa konfime nan dènye segonn"
+    msg = f"❌ ANILE HYBRID: {display_pair} ({direction}) — Pa konfime nan dènye segonn"
     return send_telegram_fn(msg)
 
 
@@ -315,44 +305,32 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     emoji = "🟢" if signal_data["direction"] == "CALL" else "🔴"
     quote_str = format_price(entry_quote) if entry_quote is not None else format_price(signal_data["ref_quote"])
     trend_label = "Haussier" if signal_data["direction"] == "CALL" else "Baissier"
-    strategy_name = signal_data.get("strategy_name", "ROMARIO PRO")
-
-    if signal_data.get("strategy_key") == "LEGACY":
-        votes_info = signal_data.get("votes_summary", "Auto Chart, Levels+, POC 30, POC 120")
-        return (
-            f"🤖 {VERSION} — {strategy_name} 💎\n"
-            f"{emoji} {signal_data['direction']} | {display_pair} (Payout: {payout:.0f}%)\n"
-            f"📊 Akò: {signal_data['win_prob']}% | {signal_data['passed_rules']}/{signal_data['total_rules']} estrateji dakò ✅\n"
-            f"🧩 Sub-estrateji: {votes_info}\n"
-            f"🎯 Kot: {quote_str}\n"
-            f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)"
-        )
 
     return (
-        f"🤖 {VERSION} — {strategy_name} 💎\n"
+        f"🤖 {VERSION} — ULTRA STRONG 💎\n"
         f"{emoji} {signal_data['direction']} | {display_pair} (Payout: {payout:.0f}%)\n"
-        f"📊 Konfyans: {signal_data['win_prob']}% | {signal_data['passed_rules']}/{signal_data['total_rules']} estrateji pase ✅\n"
-        f"📈 Tandans M1/M5: {trend_label} (ADX: {signal_data['adx']:.1f}) | RSI: {signal_data['rsi']:.1f} (Pullback)\n"
+        f"📊 Konfyans: {signal_data['win_prob']}% | {signal_data['passed']}/4 POC/Levels + EMA/ADX/RSI ✅\n"
+        f"🧩 Sub-estrateji: {signal_data['votes_summary']}\n"
+        f"📈 Tandans M1: {trend_label} (ADX: {signal_data['adx']:.1f}) | RSI: {signal_data['rsi']:.1f}\n"
         f"🎯 Kot: {quote_str}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)"
     )
 
 
-def handle_otcharts_60s_result(pair, payout, is_win, entry_quote, exit_quote, send_fn, strategy_label=""):
+def handle_otcharts_60s_result(pair, payout, is_win, entry_quote, exit_quote, send_fn):
     display_pair = format_display_pair(pair)
-    tag = f" [{strategy_label}]" if strategy_label else ""
     if is_win:
-        msg = f"✅ WIN{tag} | {display_pair} (+{payout:.0f}%) | {format_price(entry_quote)} → {format_price(exit_quote)}"
+        msg = f"✅ WIN [HYBRID] | {display_pair} (+{payout:.0f}%) | {format_price(entry_quote)} → {format_price(exit_quote)}"
     else:
         register_loss(pair)
-        msg = f"❌ LOSS{tag} | {display_pair} | {format_price(entry_quote)} → {format_price(exit_quote)}"
+        msg = f"❌ LOSS [HYBRID] | {display_pair} | {format_price(entry_quote)} → {format_price(exit_quote)}"
     send_fn(msg)
 
 
 # =====================================================
-# KALKIL ENDIKATÈ YO (EMA, RSI, ADX)
+# KALKIL ENDIKATÈ YO (EMA 20, EMA 50, RSI 14, ADX 14)
 # =====================================================
-def calc_ema_aligned(values, period=EMA_PERIOD):
+def calc_ema_aligned(values, period):
     n = len(values)
     out = [None] * n
     if n < period:
@@ -464,88 +442,192 @@ def calc_adx_series(candles, period=ADX_PERIOD):
     return out
 
 
-def calc_confidence_pct(adx, rsi, direction):
-    adx_bonus = min(5.0, max(0.0, (adx - ADX_MIN) * 0.5))
-    if direction == "CALL":
-        dist_from_edge = min(abs(rsi - CALL_RSI_MIN), abs(CALL_RSI_MAX - rsi))
-    else:
-        dist_from_edge = min(abs(rsi - PUT_RSI_MIN), abs(PUT_RSI_MAX - rsi))
-    rsi_bonus = min(3.0, max(0.0, dist_from_edge * 0.25))
-    return min(97, max(90, int(round(90.0 + adx_bonus + rsi_bonus))))
-
-
 # =====================================================
-# 4A. ANSYEN ESTRATEJI (Auto Chart, Levels+, POC 30, POC 120)
-#     - 3 estrateji sou 4 oblije dakò
-#     - Si gen yon direksyon opoze -> pa voye siyal
+# 4 ESTRATEJI POC/LEVELS YO (POC30, POC120, Levels40, Chart12)
 # =====================================================
-def _vote_auto_chart(closes, ema20):
-    if len(closes) < 2 or ema20 is None:
+def _poc_vote(candles, lookback):
+    if len(candles) < max(lookback + 2, 10):
         return None
-    price = closes[-1]
-    prev_close = closes[-2]
-    if price > ema20 and prev_close >= ema20:
-        return "CALL"
-    if price < ema20 and prev_close <= ema20:
-        return "PUT"
-    return None
-
-
-def _vote_levels_plus(candles):
-    if len(candles) < 21:
-        return None
-    recent_20 = candles[-21:-1]
-    high_20 = max(c["high"] for c in recent_20)
-    low_20 = min(c["low"] for c in recent_20)
-    rng = high_20 - low_20
-    if rng <= 1e-12:
-        return None
-    price = candles[-1]["close"]
-    if price <= low_20 + (rng * 0.25) and candles[-1]["close"] >= candles[-1]["open"]:
-        return "CALL"
-    if price >= high_20 - (rng * 0.25) and candles[-1]["close"] <= candles[-1]["open"]:
-        return "PUT"
-    return None
-
-
-def _vote_poc_window(candles, lookback_bars):
-    if len(candles) < max(lookback_bars + 2, 10):
-        return None
-    subset = candles[-(lookback_bars + 1):-1]
-    high_w = max(c["high"] for c in subset)
-    low_w = min(c["low"] for c in subset)
-    if high_w - low_w <= 1e-12:
+    subset = candles[-(lookback + 1):-1]
+    hi_w = max(c["high"] for c in subset)
+    lo_w = min(c["low"] for c in subset)
+    if hi_w - lo_w <= 1e-12:
         return None
 
-    # Kalkile Point of Control (POC) apati distribisyon pri nan fenèt la
     bins = 12
-    step = (high_w - low_w) / bins
+    step = (hi_w - lo_w) / bins
     weights = [0.0] * bins
     for c in subset:
         typical = (c["high"] + c["low"] + c["close"]) / 3.0
-        idx = min(bins - 1, max(0, int((typical - low_w) / step)))
+        idx = min(bins - 1, max(0, int((typical - lo_w) / step)))
         body_or_range = max(abs(c["close"] - c["open"]), (c["high"] - c["low"]) * 0.25, 1e-12)
         weights[idx] += body_or_range
 
     poc_idx = max(range(bins), key=lambda i: weights[i])
-    poc_price = low_w + ((poc_idx + 0.5) * step)
-    curr_price = candles[-1]["close"]
-    prev_price = candles[-2]["close"]
+    poc_price = lo_w + ((poc_idx + 0.5) * step)
+    curr_close = candles[-1]["close"]
+    prev_close = candles[-2]["close"]
 
-    if curr_price > poc_price and prev_price >= poc_price * 0.9999:
+    if curr_close > poc_price and prev_close >= poc_price * 0.9999:
         return "CALL"
-    if curr_price < poc_price and prev_price <= poc_price * 1.0001:
+    if curr_close < poc_price and prev_close <= poc_price * 1.0001:
         return "PUT"
     return None
 
 
-def evaluate_legacy_strategy(candles, symbol=None, next_candle_time=None):
+def _levels40_vote(candles):
+    if len(candles) < 41:
+        return None
+    recent_40 = candles[-41:-1]
+    hi_40 = max(c["high"] for c in recent_40)
+    lo_40 = min(c["low"] for c in recent_40)
+    rng = hi_40 - lo_40
+    if rng <= 1e-12:
+        return None
+    curr = candles[-1]
+    if curr["close"] <= lo_40 + (rng * 0.25) and curr["close"] >= curr["open"]:
+        return "CALL"
+    if curr["close"] >= hi_40 - (rng * 0.25) and curr["close"] <= curr["open"]:
+        return "PUT"
+    return None
+
+
+def _chart12_vote(candles):
+    if len(candles) < 13:
+        return None
+    recent_12 = candles[-13:-1]
+    bull_bars = sum(1 for c in recent_12 if c["close"] > c["open"])
+    bear_bars = sum(1 for c in recent_12 if c["close"] < c["open"])
+    curr = candles[-1]
+    if bull_bars >= 7 and curr["close"] > curr["open"]:
+        return "CALL"
+    if bear_bars >= 7 and curr["close"] < curr["open"]:
+        return "PUT"
+    return None
+
+
+def evaluate_poc_levels_4(candles):
+    """Evalye POC30, POC120, Levels40, ak Chart12 epi retounen diksyonè rezilta a."""
+    votes = {
+        "POC30": _poc_vote(candles, 30),
+        "POC120": _poc_vote(candles, min(120, len(candles) - 2)),
+        "Levels40": _levels40_vote(candles),
+        "Chart12": _chart12_vote(candles),
+    }
+    call_votes = sum(1 for v in votes.values() if v == "CALL")
+    put_votes = sum(1 for v in votes.values() if v == "PUT")
+
+    if call_votes > put_votes:
+        direction = "CALL"
+        passed = call_votes
+    elif put_votes > call_votes:
+        direction = "PUT"
+        passed = put_votes
+    else:
+        direction = None
+        passed = 0
+
+    if BLOCK_OPPOSITE_VOTES and direction == "CALL" and put_votes > 0:
+        return {
+            "direction": None,
+            "passed": 0,
+            "opposite_blocked": True,
+            "votes": votes,
+            "votes_summary": ", ".join(f"{k}:{v or '-'}" for k, v in votes.items())
+        }
+
+    if BLOCK_OPPOSITE_VOTES and direction == "PUT" and call_votes > 0:
+        return {
+            "direction": None,
+            "passed": 0,
+            "opposite_blocked": True,
+            "votes": votes,
+            "votes_summary": ", ".join(f"{k}:{v or '-'}" for k, v in votes.items())
+        }
+
+    return {
+        "direction": direction,
+        "passed": passed,
+        "opposite_blocked": False,
+        "votes": votes,
+        "votes_summary": ", ".join(f"{k}:{v or '-'}" for k, v in votes.items())
+    }
+
+
+# =====================================================
+# FONKSYON HYBRID (ANSYEN FILTÈ + 4 ESTRATEJI POC/LEVELS)
+# =====================================================
+def get_hybrid_signal(candles, rsi, prev_rsi, adx, ema20, ema50, poc_levels_result):
     """
-    Egzekite sèlman Auto Chart, Levels+, POC 30, POC 120.
-    Egzije omwen 3/4 dakò epi okenn vòt opoze.
+    Mele ansyen sekirite (EMA + ADX + RSI) ak nouvo 4 estrateji (POC30, POC120, Levels40, Chart12)
+    pou yo antre ansanm.
     """
+    if not candles or len(candles) < MIN_CANDLES:
+        return None, "not_enough_candles"
+
+    if rsi is None or prev_rsi is None or adx is None or ema20 is None or ema50 is None:
+        return None, "indicators_unavailable"
+
+    price = candles[-1]["close"]
+    if price <= 1e-12:
+        return None, "invalid_price"
+
+    # 1. Filtè Anti-Konsolidasyon & Fòs Mache (ADX + EMA Gap + Flat EMA)
+    ema_gap = abs(ema20 - ema50) / price
+    if adx < ADX_MIN or ema_gap < MIN_EMA_GAP_RATIO:
+        return None, f"blocked_weak_or_flat_market (adx={adx:.1f}, gap={ema_gap:.6f})"
+
+    prev_5 = candles[-7:-2] if len(candles) >= 7 else candles[-6:-1]
+    if len(prev_5) >= 5:
+        avg_body_5 = sum(abs(c["close"] - c["open"]) for c in prev_5) / 5.0
+        if avg_body_5 <= 1e-12:
+            return None, "blocked_consolidation_flat_ema"
+
+        curr = candles[-1]
+        body = abs(curr["close"] - curr["open"])
+        if body <= 1e-12 or body < (avg_body_5 * MIN_CANDLE_BODY_RATIO):
+            return None, "blocked_market_doji_weak_body"
+        if body > (avg_body_5 * MAX_CANDLE_BODY_MULT):
+            return None, "blocked_market_spike_candle"
+
+        upper_wick = curr["high"] - max(curr["open"], curr["close"])
+        lower_wick = min(curr["open"], curr["close"]) - curr["low"]
+        if (upper_wick + lower_wick) / body > MAX_WICK_TO_BODY_RATIO:
+            return None, "blocked_market_heavy_wick"
+
+    recent_20 = candles[-(FLAT_RANGE_LOOKBACK + 1):-1]
+    if len(recent_20) >= FLAT_RANGE_LOOKBACK:
+        rel_range = (max(c["high"] for c in recent_20) - min(c["low"] for c in recent_20)) / price
+        if rel_range < MIN_MARKET_RANGE_RATIO:
+            return None, f"blocked_flat_market_range (range={rel_range:.6f})"
+
+    # 2. Rekipere desizyon 4 estrateji POC/Levels yo
+    if not poc_levels_result or poc_levels_result.get("opposite_blocked"):
+        return None, "poc_strategies_opposite_or_empty"
+
+    direction = poc_levels_result.get("direction")
+    passed_count = poc_levels_result.get("passed", 0)
+
+    if passed_count < MIN_STRATEGIES_PASS or direction not in ("CALL", "PUT"):
+        return None, f"poc_strategies_low ({passed_count}/4)"
+
+    # 3. Aliyen 4 estrateji POC/Levels yo ak Tandans EMA 20/50 + RSI
+    if direction == "CALL":
+        if price > ema20 and price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX) and (rsi > prev_rsi):
+            return "CALL", f"hybrid_call_ok ({passed_count}/4 + Trend/RSI)"
+        return None, "call_blocked_by_trend_or_rsi"
+
+    if direction == "PUT":
+        if price < ema20 and price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX) and (rsi < prev_rsi):
+            return "PUT", f"hybrid_put_ok ({passed_count}/4 + Trend/RSI)"
+        return None, "put_blocked_by_trend_or_rsi"
+
+    return None, "no_hybrid_match"
+
+
+def evaluate_hybrid_candles(candles, symbol=None, next_candle_time=None):
     if len(candles) < MIN_CANDLES:
-        return None, "legacy_not_enough_candles"
+        return None, "not_enough_candles"
 
     if symbol is not None and next_candle_time is not None:
         allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
@@ -554,243 +636,48 @@ def evaluate_legacy_strategy(candles, symbol=None, next_candle_time=None):
 
     window = candles[-130:] if len(candles) >= 130 else candles
     closes = [c["close"] for c in window]
-    ema20_series = calc_ema_aligned(closes, 20)
-    ema20_val = ema20_series[-1]
-
-    votes = {
-        "Auto Chart": _vote_auto_chart(closes, ema20_val),
-        "Levels+": _vote_levels_plus(window),
-        "POC 30": _vote_poc_window(window, 30),
-        "POC 120": _vote_poc_window(window, min(120, len(window) - 2)),
-    }
-
-    call_count = sum(1 for v in votes.values() if v == "CALL")
-    put_count = sum(1 for v in votes.values() if v == "PUT")
-
-    if call_count >= LEGACY_MIN_AGREEMENT:
-        if LEGACY_BLOCK_OPPOSITE and put_count > 0:
-            return None, f"legacy_opposite_direction_blocked (CALL={call_count}, PUT={put_count})"
-        direction = "CALL"
-        agreed = call_count
-    elif put_count >= LEGACY_MIN_AGREEMENT:
-        if LEGACY_BLOCK_OPPOSITE and call_count > 0:
-            return None, f"legacy_opposite_direction_blocked (PUT={put_count}, CALL={call_count})"
-        direction = "PUT"
-        agreed = put_count
-    else:
-        return None, f"legacy_no_3of4_agreement (CALL={call_count}, PUT={put_count})"
-
-    votes_summary = ", ".join(f"{k}: {v or 'NONE'}" for k, v in votes.items())
-    conf_pct = 92 if agreed == 3 else 96
-
-    return {
-        "strategy_key": "LEGACY",
-        "strategy_name": "LEGACY (Auto Chart / Levels+ / POC 30 / POC 120)",
-        "direction": direction,
-        "win_prob": conf_pct,
-        "passed_rules": agreed,
-        "total_rules": LEGACY_TOTAL_STRATEGIES,
-        "votes_summary": votes_summary,
-        "ref_quote": closes[-1],
-        "candle_time": window[-1]["time"]
-    }, f"legacy_valid_{direction.lower()} ({agreed}/{LEGACY_TOTAL_STRATEGIES} | {votes_summary})"
-
-
-# =====================================================
-# 4B. NOUVO ESTRATEJI (Pullback Strik M1 + Blokaj Konsolidasyon)
-# =====================================================
-def check_pullback_setup(
-    candles,
-    rsi,
-    prev_rsi,
-    adx,
-    prev_adx,
-    ema50,
-    confidence=100,
-    symbol=None,
-    next_candle_time=None,
-    ema_series=None
-):
-    """
-    Verifye Tandans Fò (ADX >= 29) + Blokaj Konsolidasyon + Vrè Pullback 3 Bouji + Direksyon RSI + Support/Resistance.
-    """
-    if len(candles) < MIN_CANDLES:
-        return None, "not_enough_candles"
-
-    if symbol is not None and next_candle_time is not None:
-        allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
-        if not allowed:
-            return None, reason
-
-    if rsi is None or prev_rsi is None or adx is None or ema50 is None:
-        return None, "indicators_unavailable"
-
-    prev_adx_ref = prev_adx if prev_adx is not None else adx
-
-    if adx < ADX_MIN or (adx < prev_adx_ref - ADX_FALL_TOLERANCE):
-        return None, f"adx_too_low (adx={adx:.1f})"
-
-    if confidence < MIN_CONFIDENCE:
-        return None, f"low_confidence ({confidence}%)"
-
-    window = candles[-100:] if len(candles) >= 100 else candles
-    if len(window) < max(SR_LOOKBACK + 2, 5):
-        return None, "not_enough_sr_candles"
-
-    prev_5 = window[-7:-2] if len(window) >= 7 else window[-6:-1]
-    if len(prev_5) < 5:
-        return None, "not_enough_prev_5_candles"
-
-    avg_body_5 = sum(abs(c["close"] - c["open"]) for c in prev_5) / 5.0
-
-    # Blokaj konsolidasyon lè EMA 50 a plat
-    if ema_series and len(ema_series) > EMA_FLAT_LOOKBACK:
-        past_ema = ema_series[-(EMA_FLAT_LOOKBACK + 1)]
-        if past_ema is not None and avg_body_5 > 1e-12:
-            ema_slope_move = abs(ema50 - past_ema)
-            if ema_slope_move < (avg_body_5 * EMA_FLAT_BODY_MULT):
-                return None, "blocked_consolidation_flat_ema"
-
-    recent_20 = window[-(SR_LOOKBACK + 1):-1]
-    highest_20 = max(c["high"] for c in recent_20)
-    lowest_20 = min(c["low"] for c in recent_20)
-    price_range = highest_20 - lowest_20
-    if price_range <= 1e-12:
-        return None, "flat_range_20"
-
-    resistance_zone = highest_20 - (price_range * SR_MARGIN)
-    support_zone = lowest_20 + (price_range * SR_MARGIN)
-
-    c_minus_1 = window[-1]
-    c_minus_2 = window[-2]
-    c_minus_3 = window[-3]
-    c_minus_4 = window[-4]
-    price = c_minus_1["close"]
-
-    curr_body = abs(c_minus_1["close"] - c_minus_1["open"])
-
-    if curr_body <= 1e-12 or avg_body_5 <= 1e-12 or curr_body < (avg_body_5 * DOJI_BODY_RATIO):
-        return None, f"doji_or_flat_candle (body={curr_body:.6f}, avg5={avg_body_5:.6f})"
-
-    touches_or_crosses_ema = (c_minus_1["low"] <= ema50 <= c_minus_1["high"])
-    min_dist_from_ema = avg_body_5 * EMA_TOUCH_BUFFER_RATIO
-    if touches_or_crosses_ema or abs(price - ema50) < min_dist_from_ema:
-        return None, f"too_close_or_touching_ema50 (price={price:.6f}, ema50={ema50:.6f}, rsi={rsi:.1f})"
-
-    if curr_body > (avg_body_5 * MAX_PULLBACK_BODY_MULT):
-        return None, f"oversized_candle (body={curr_body:.6f}, max={avg_body_5 * MAX_PULLBACK_BODY_MULT:.6f})"
-
-    valid_uptrend_pullback = (
-        (c_minus_2["close"] < c_minus_2["open"]) and
-        (c_minus_3["close"] > c_minus_3["open"]) and
-        (c_minus_4["close"] > c_minus_4["open"]) and
-        (rsi > prev_rsi)
-    )
-
-    valid_downtrend_pullback = (
-        (c_minus_2["close"] > c_minus_2["open"]) and
-        (c_minus_3["close"] < c_minus_3["open"]) and
-        (c_minus_4["close"] < c_minus_4["open"]) and
-        (rsi < prev_rsi)
-    )
-
-    diag = (
-        f"PRICE={price:.6f} EMA50={ema50:.6f} RSI={rsi:.1f} (prev={prev_rsi:.1f}) "
-        f"ADX={adx:.1f} SUP={support_zone:.6f} RES={resistance_zone:.6f}"
-    )
-
-    if price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
-        if price >= resistance_zone:
-            return None, f"{diag} blocked_at_resistance"
-        if valid_uptrend_pullback:
-            conf_pct = calc_confidence_pct(adx, rsi, "CALL")
-            if conf_pct < MIN_CONFIDENCE:
-                return None, f"{diag} low_confidence ({conf_pct}%)"
-            return {
-                "strategy_key": "PULLBACK",
-                "strategy_name": "PULLBACK STRIK M1",
-                "direction": "CALL",
-                "ema50": ema50,
-                "rsi": rsi,
-                "prev_rsi": prev_rsi,
-                "adx": adx,
-                "support_zone": support_zone,
-                "resistance_zone": resistance_zone,
-                "win_prob": conf_pct,
-                "passed_rules": 6,
-                "total_rules": 6,
-                "ref_quote": price,
-                "candle_time": c_minus_1["time"]
-            }, f"{diag} valid_pullback_call (conf={conf_pct}%)"
-
-    if price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
-        if price <= support_zone:
-            return None, f"{diag} blocked_at_support"
-        if valid_downtrend_pullback:
-            conf_pct = calc_confidence_pct(adx, rsi, "PUT")
-            if conf_pct < MIN_CONFIDENCE:
-                return None, f"{diag} low_confidence ({conf_pct}%)"
-            return {
-                "strategy_key": "PULLBACK",
-                "strategy_name": "PULLBACK STRIK M1",
-                "direction": "PUT",
-                "ema50": ema50,
-                "rsi": rsi,
-                "prev_rsi": prev_rsi,
-                "adx": adx,
-                "support_zone": support_zone,
-                "resistance_zone": resistance_zone,
-                "win_prob": conf_pct,
-                "passed_rules": 6,
-                "total_rules": 6,
-                "ref_quote": price,
-                "candle_time": c_minus_1["time"]
-            }, f"{diag} valid_pullback_put (conf={conf_pct}%)"
-
-    return None, f"{diag} no_pullback_setup"
-
-
-def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
-    if len(candles) < MIN_CANDLES:
-        return None, "not_enough_candles"
-
-    window = candles[-100:] if len(candles) >= 100 else candles
-    closes = [c["close"] for c in window]
-    ema_vals = calc_ema_aligned(closes, EMA_PERIOD)
+    ema20_vals = calc_ema_aligned(closes, EMA_FAST_PERIOD)
+    ema50_vals = calc_ema_aligned(closes, EMA_PERIOD)
     rsi_vals = calc_rsi_aligned(closes, RSI_PERIOD)
-    adx_series = calc_adx_series(window, ADX_PERIOD)
+    adx_vals = calc_adx_series(window, ADX_PERIOD)
 
+    ema20_val = ema20_vals[-1]
+    ema50_val = ema50_vals[-1]
     rsi_val = rsi_vals[-1]
     prev_rsi_val = rsi_vals[-2] if len(rsi_vals) >= 2 else None
-    adx_val = adx_series[-1]
-    prev_adx_val = adx_series[-2] if len(adx_series) >= 2 else None
-    ema50_val = ema_vals[-1]
+    adx_val = adx_vals[-1]
 
-    est_conf = 100
-    if adx_val is not None and rsi_val is not None:
-        est_conf = max(
-            calc_confidence_pct(adx_val, rsi_val, "CALL"),
-            calc_confidence_pct(adx_val, rsi_val, "PUT")
-        )
-
-    return check_pullback_setup(
+    poc_res = evaluate_poc_levels_4(window)
+    sig_dir, reason = get_hybrid_signal(
         window,
         rsi=rsi_val,
         prev_rsi=prev_rsi_val,
         adx=adx_val,
-        prev_adx=prev_adx_val,
+        ema20=ema20_val,
         ema50=ema50_val,
-        confidence=est_conf,
-        symbol=symbol,
-        next_candle_time=next_candle_time,
-        ema_series=ema_vals
+        poc_levels_result=poc_res
     )
 
+    if sig_dir not in ("CALL", "PUT"):
+        return None, f"{reason} [{poc_res.get('votes_summary', '')}]"
 
-def evaluate_strategy_by_key(strategy_key, candles, symbol=None, next_candle_time=None):
-    if strategy_key == "LEGACY":
-        return evaluate_legacy_strategy(candles, symbol=symbol, next_candle_time=next_candle_time)
-    return evaluate_candles_pullback(candles, symbol=symbol, next_candle_time=next_candle_time)
+    passed_count = poc_res["passed"]
+    adx_bonus = min(4.0, max(0.0, (adx_val - ADX_MIN) * 0.4))
+    win_prob = min(97, max(90, int(round((89.0 if passed_count == 3 else 93.0) + adx_bonus))))
+
+    return {
+        "direction": sig_dir,
+        "passed": passed_count,
+        "votes_summary": poc_res["votes_summary"],
+        "ema20": ema20_val,
+        "ema50": ema50_val,
+        "rsi": rsi_val,
+        "prev_rsi": prev_rsi_val,
+        "adx": adx_val,
+        "win_prob": win_prob,
+        "ref_quote": closes[-1],
+        "candle_time": window[-1]["time"]
+    }, f"{reason} (conf={win_prob}% | {poc_res['votes_summary']})"
 
 
 def build_live_window(symbol, histories, current_bar):
@@ -812,16 +699,10 @@ def score_setup_quality(candles):
     if not candles or len(candles) < MIN_CANDLES:
         return 0.0
 
+    sig, _ = evaluate_hybrid_candles(candles)
     score = 20.0
-    if ACTIVE_STRATEGY_MODE in ("BOTH", "PULLBACK"):
-        sig_pb, _ = evaluate_candles_pullback(candles)
-        if sig_pb is not None:
-            score += 60.0
-
-    if ACTIVE_STRATEGY_MODE in ("BOTH", "LEGACY"):
-        sig_leg, _ = evaluate_legacy_strategy(candles)
-        if sig_leg is not None:
-            score += 55.0
+    if sig is not None:
+        score += 60.0
 
     window = candles[-80:] if len(candles) >= 80 else candles
     adx_series = calc_adx_series(window, ADX_PERIOD)
@@ -927,7 +808,6 @@ def finalize_pending_trade(pending, last_prices):
     sym = pending["symbol"]
     entry_price = pending["entry_price"]
     exit_price = pending["last_price"] if pending["last_price"] is not None else last_prices.get(sym)
-    strat_label = pending.get("strategy_key", "")
 
     if entry_price is not None and exit_price is not None:
         is_win = (
@@ -940,29 +820,19 @@ def finalize_pending_trade(pending, last_prices):
             is_win,
             entry_price,
             exit_price,
-            send_telegram_fn,
-            strategy_label=strat_label
+            send_telegram_fn
         )
-        log(f"{sym} [{strat_label}]: OTCharts 60s check -> {'WIN' if is_win else 'LOSS'}. Stopping bot.")
+        log(f"{sym}: OTCharts 60s check -> {'WIN' if is_win else 'LOSS'}. Stopping bot.")
     else:
-        log(f"{sym} [{strat_label}]: Missing entry/exit tick. Stopping bot.")
-
-
-def _enabled_strategy_keys():
-    if ACTIVE_STRATEGY_MODE == "LEGACY":
-        return ["LEGACY"]
-    if ACTIVE_STRATEGY_MODE == "PULLBACK":
-        return ["PULLBACK"]
-    return ["LEGACY", "PULLBACK"]
+        log(f"{sym}: Missing entry/exit tick. Stopping bot.")
 
 
 def run_live_stream(monitored, histories, current_bars, deadline):
     symbols = [item["symbol"] for item in monitored]
     payout_map = {item["symbol"]: item["payout"] for item in monitored}
-    enabled_strategies = _enabled_strategy_keys()
     params = {"venue": VENUE, "symbol": ",".join(symbols)}
 
-    log(f"Scanning {len(symbols)} pairs ({', '.join(symbols)}) | Strategies: {', '.join(enabled_strategies)}...")
+    log(f"Scanning {len(symbols)} pairs ({', '.join(symbols)}) | HYBRID MODE...")
     response = api_get("/v1/stream", params=params, stream=True)
 
     connected_symbols = set()
@@ -978,23 +848,21 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         payout = payout_map.get(sym, MIN_PAYOUT)
         entry_ts = compute_utc5_entry_timestamp(bar_time)
         entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
-        strat_key = signal_data.get("strategy_key", "PULLBACK")
 
         allowed, reason = can_send_signal(sym, entry_ts)
         if not allowed:
-            log(f"{sym} [{strat_key}]: Signal blocked ({reason}) for {entry_time_str}.")
+            log(f"{sym}: Signal blocked ({reason}) for {entry_time_str}.")
             return False
 
         if locked_order is None or not locked_order.get("pre_alert_sent"):
-            detail = f"RSI: {signal_data['rsi']:.1f}" if "rsi" in signal_data else f"{signal_data['passed_rules']}/{signal_data['total_rules']}"
             send_pre_signal_pair_alert(
                 sym,
                 payout,
                 entry_time_str,
                 max(1, int(round(sec_left))),
                 signal_data["direction"],
-                strat_key,
-                detail_str=detail
+                signal_data["rsi"],
+                signal_data["passed"]
             )
             time.sleep(0.3)
 
@@ -1012,7 +880,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 "symbol": sym,
                 "payout": payout,
                 "direction": signal_data["direction"],
-                "strategy_key": strat_key,
                 "entry_time": entry_ts,
                 "expiry_time": entry_ts + EXPIRATION,
                 "entry_price": None,
@@ -1020,7 +887,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             }
             locked_order = None
             log(
-                f"{sym} [{strat_key}]: SENT FINAL SIGNAL {signal_data['direction']} "
+                f"{sym}: SENT FINAL HYBRID SIGNAL {signal_data['direction']} "
+                f"({signal_data['passed']}/4, EMA50={signal_data['ema50']:.6f}, RSI={signal_data['rsi']:.1f}, ADX={signal_data['adx']:.1f}) "
                 f"-> Next Candle {entry_time_str}"
             )
             return True
@@ -1144,9 +1012,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 ):
                     closed_window = histories[symbol][-CANDLE_LIMIT:]
                     next_candle_ts = compute_utc5_entry_timestamp(clean_bar["time"])
-                    strat_key = locked_order["strategy_key"]
-                    sig_closed, diag_closed = evaluate_strategy_by_key(
-                        strat_key,
+                    sig_closed, diag_closed = evaluate_hybrid_candles(
                         closed_window,
                         symbol=symbol,
                         next_candle_time=next_candle_ts
@@ -1155,8 +1021,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], 1, sig_closed):
                             active_trade["entry_price"] = price
                     else:
-                        log(f"{symbol} [{strat_key}]: Cancelled at bar close ({diag_closed}).")
-                        send_cancelled_pair_alert(symbol, locked_order["direction"], strat_key)
+                        log(f"{symbol}: Cancelled at bar close ({diag_closed}).")
+                        send_cancelled_pair_alert(symbol, locked_order["direction"])
                         locked_order = None
 
                 current_bars[symbol] = {
@@ -1172,7 +1038,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left_in_bar = (current["time"] + TIMEFRAME) - feed_time
 
-            # ETAP 1: Voye PREPARE sèlman nan dènye 6s–20s bouji a (chak estrateji evalye separeman)
+            # ETAP 1: Voye PREPARE sèlman nan dènye 6s–20s bouji a
             if locked_order is None and PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
                 stage_key = (symbol, current["time"])
                 last_eval_ts = staged_setups.get(stage_key, 0)
@@ -1181,42 +1047,37 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
                         entry_ts = compute_utc5_entry_timestamp(current["time"])
-                        for strat_key in enabled_strategies:
-                            signal_data, diag = evaluate_strategy_by_key(
-                                strat_key,
-                                window,
-                                symbol=symbol,
-                                next_candle_time=entry_ts
-                            )
-                            log(f"{symbol} [{strat_key}] ({int(max(1, seconds_left_in_bar))}s): {diag}")
-                            if signal_data:
-                                entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
-                                sec_left = max(1, int(round(seconds_left_in_bar)))
-                                payout = payout_map.get(symbol, MIN_PAYOUT)
-                                locked_order = {
-                                    "symbol": symbol,
-                                    "payout": payout,
-                                    "bar_time": current["time"],
-                                    "strategy_key": strat_key,
-                                    "direction": signal_data["direction"],
-                                    "win_prob": signal_data["win_prob"],
-                                    "entry_ts": entry_ts,
-                                    "entry_time_str": entry_time_str,
-                                    "pre_alert_sent": False
-                                }
-                                detail = f"RSI: {signal_data['rsi']:.1f}" if "rsi" in signal_data else f"{signal_data['passed_rules']}/{signal_data['total_rules']}"
-                                if send_pre_signal_pair_alert(
-                                    symbol,
-                                    payout,
-                                    entry_time_str,
-                                    sec_left,
-                                    signal_data["direction"],
-                                    strat_key,
-                                    detail_str=detail
-                                ):
-                                    locked_order["pre_alert_sent"] = True
-                                log(f"{symbol} [{strat_key}]: LOCKED ({signal_data['direction']}) at {sec_left}s left -> {diag}")
-                                break
+                        signal_data, diag = evaluate_hybrid_candles(
+                            window,
+                            symbol=symbol,
+                            next_candle_time=entry_ts
+                        )
+                        log(f"{symbol} ({int(max(1, seconds_left_in_bar))}s): {diag}")
+                        if signal_data:
+                            entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
+                            sec_left = max(1, int(round(seconds_left_in_bar)))
+                            payout = payout_map.get(symbol, MIN_PAYOUT)
+                            locked_order = {
+                                "symbol": symbol,
+                                "payout": payout,
+                                "bar_time": current["time"],
+                                "direction": signal_data["direction"],
+                                "win_prob": signal_data["win_prob"],
+                                "entry_ts": entry_ts,
+                                "entry_time_str": entry_time_str,
+                                "pre_alert_sent": False
+                            }
+                            if send_pre_signal_pair_alert(
+                                symbol,
+                                payout,
+                                entry_time_str,
+                                sec_left,
+                                signal_data["direction"],
+                                signal_data["rsi"],
+                                signal_data["passed"]
+                            ):
+                                locked_order["pre_alert_sent"] = True
+                            log(f"{symbol}: LOCKED HYBRID ({signal_data['direction']}) at {sec_left}s left -> {diag}")
 
             if locked_order is not None and symbol != locked_order["symbol"]:
                 continue
@@ -1226,9 +1087,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
                     entry_ts = compute_utc5_entry_timestamp(current["time"])
-                    strat_key = locked_order["strategy_key"] if locked_order is not None else enabled_strategies[0]
-                    signal_data, diag = evaluate_strategy_by_key(
-                        strat_key,
+                    signal_data, diag = evaluate_hybrid_candles(
                         window,
                         symbol=symbol,
                         next_candle_time=entry_ts
@@ -1239,8 +1098,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     elif seconds_left_in_bar <= 1.0:
                         current["final_verified"] = True
                         if locked_order is not None and locked_order["symbol"] == symbol:
-                            log(f"{symbol} [{strat_key}]: Cancelled at final check ({diag}).")
-                            send_cancelled_pair_alert(symbol, locked_order["direction"], strat_key)
+                            log(f"{symbol}: Cancelled at final check ({diag}).")
+                            send_cancelled_pair_alert(symbol, locked_order["direction"])
                             locked_order = None
 
     finally:
@@ -1263,7 +1122,7 @@ def fetch_eligible_with_retry(deadline):
 
 
 def main():
-    log(f"{VERSION} starting (Mode: {ACTIVE_STRATEGY_MODE})...")
+    log(f"{VERSION} starting...")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Credentials missing!")
         sys.exit(1)
