@@ -21,7 +21,7 @@ EXPIRATION = 60                 # Ekspirasyon 60 segonn (1 minit)
 MIN_PAYOUT = 92.0               # Sèlman mache ki gen 92%+ payout sou OTC
 PRE_ALERT_MAX = 20.0            # Voye PREPARE nan dènye 6s–20s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 2.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
+CONFIRM_WINDOW_MAX = 3.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1         # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
@@ -40,11 +40,12 @@ CALL_RSI_MAX = 64.5
 PUT_RSI_MIN = 34.0
 PUT_RSI_MAX = 58.0
 
-ADX_MIN = 24.0                  # Bloke tout mache mou (< 23.0)
+ADX_MIN = 23.0                  # Bloke tout mache mou (< 23.0)
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 
 # Paramèt 4 estrateji Kod 2 yo (AUTO_CHART, LEVELS_PLUS, POC_30, POC_120)
+MIN_STRATEGIES_PASS = 2         # Omwen 2 (oswa 3) nan 4 estrateji yo dwe dakò
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -116,7 +117,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProAllStrategies/6.0",
+            "User-Agent": "RomarioProAllStrategies/6.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -529,6 +530,15 @@ def poc120_signal(candles):
 # =====================================================
 # 4. EVALYASYON TOUT ESTRATEJI ANSANM
 # =====================================================
+def has_level_opposition(votes, target_direction):
+    """Bloke siyal la si POC_120, POC_30, oswa LEVELS_PLUS vote nan sans kontrè a."""
+    opposite = "PUT" if target_direction == "CALL" else "CALL"
+    for key in ("POC_120", "POC_30", "LEVELS_PLUS"):
+        if votes.get(key) == opposite:
+            return key
+    return None
+
+
 def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_ts=None):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
@@ -611,10 +621,15 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
 
     if price > ema20 and price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
         agree_count = sum(1 for v in votes.values() if v == "CALL")
+        opposed_by = has_level_opposition(votes, "CALL")
+        if opposed_by is not None:
+            return None, f"{diag} opposed_by_{opposed_by}"
+        if agree_count < MIN_STRATEGIES_PASS:
+            return None, f"{diag} need_{MIN_STRATEGIES_PASS}_votes_got_{agree_count}"
         if price >= resistance_zone and votes["LEVELS_PLUS"] != "CALL":
             return None, f"{diag} blocked_at_resistance"
 
-        if valid_uptrend_pullback or agree_count >= 1 or (
+        if valid_uptrend_pullback or agree_count >= MIN_STRATEGIES_PASS or (
             (c_minus_3["close"] > c_minus_3["open"]) and
             (c_minus_4["close"] > c_minus_4["open"]) and
             curr_wick_down and
@@ -640,10 +655,15 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
 
     if price < ema20 and price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
         agree_count = sum(1 for v in votes.values() if v == "PUT")
+        opposed_by = has_level_opposition(votes, "PUT")
+        if opposed_by is not None:
+            return None, f"{diag} opposed_by_{opposed_by}"
+        if agree_count < MIN_STRATEGIES_PASS:
+            return None, f"{diag} need_{MIN_STRATEGIES_PASS}_votes_got_{agree_count}"
         if price <= support_zone and votes["LEVELS_PLUS"] != "PUT":
             return None, f"{diag} blocked_at_support"
 
-        if valid_downtrend_pullback or agree_count >= 1 or (
+        if valid_downtrend_pullback or agree_count >= MIN_STRATEGIES_PASS or (
             (c_minus_3["close"] < c_minus_3["open"]) and
             (c_minus_4["close"] < c_minus_4["open"]) and
             curr_wick_up and
@@ -1107,121 +1127,4 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     signal_data, diag = evaluate_candles_pullback(window, symbol=symbol, now_ts=now)
                     if signal_data:
                         if emit_final_signal(symbol, current["time"], price, seconds_left_in_bar, signal_data, now):
-                            current["final_verified"] = True
-                    elif seconds_left_in_bar <= 1.0:
-                        current["final_verified"] = True
-                        if locked_order is not None and locked_order["symbol"] == symbol:
-                            log(f"{symbol}: Cancelled at final check ({diag}).")
-                            send_cancelled_pair_alert(symbol, locked_order["direction"])
-                            locked_order = None
-
-    finally:
-        response.close()
-
-    return "stop" if signals_sent >= MAX_SIGNALS_PER_RUN else "reconnect"
-
-
-def fetch_eligible_with_retry(deadline):
-    while True:
-        try:
-            return get_eligible_symbols()
-        except Exception as e:
-            remaining = deadline - datetime.now(USER_TZ).timestamp()
-            if remaining <= 3.0:
-                raise
-            wait_sec = min(4.0, max(1.0, remaining - 1.0))
-            log(f"Symbols fetch failed ({e}). Retrying in {wait_sec:.1f}s...")
-            time.sleep(wait_sec)
-
-
-def main():
-    global last_scan_time
-    log(f"{VERSION} starting...")
-    if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log("Credentials missing!")
-        sys.exit(1)
-
-    deadline = datetime.now(USER_TZ).timestamp() + MAX_WAIT_SECONDS
-
-    try:
-        eligible = fetch_eligible_with_retry(deadline)
-    except Exception as e:
-        log(f"Unable to load eligible symbols: {e}")
-        sys.exit(0)
-
-    if not eligible:
-        log(f"No clean pairs >= {MIN_PAYOUT:.0f}% open right now.")
-        sys.exit(0)
-
-    histories, ranked = download_all_histories(eligible)
-    if not ranked:
-        log("No candle history available.")
-        sys.exit(0)
-
-    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
-    top_pairs = ranked[:active_limit]
-    log("Scanning pairs: " + ", ".join(f"{x['symbol']}(score={x['setup_score']})" for x in top_pairs))
-
-    current_bars = {}
-    last_scan_time = time.time()
-
-    reconnects = 0
-    while datetime.now(USER_TZ).timestamp() < deadline:
-        stream_subset = ranked[:active_limit]
-        try:
-            status = run_live_stream(stream_subset, histories, current_bars, deadline)
-            if status in ("done", "stop"):
-                log(f"{VERSION} finished.")
-                sys.stdout.flush()
-                os._exit(0)
-            if status == "rescan":
-                log("Refreshing pair ranking...")
-                refreshed = refresh_ranked_pairs(eligible, histories)
-                if refreshed:
-                    ranked = refreshed
-                    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
-                    current_bars.clear()
-                last_scan_time = time.time()
-                continue
-            reconnects += 1
-            if reconnects > MAX_RECONNECTS:
-                break
-            rem = deadline - datetime.now(USER_TZ).timestamp()
-            wait_sec = min(7.0, max(2.0, rem))
-            log(f"Reconnecting in {wait_sec:.1f}s...")
-            time.sleep(wait_sec)
-        except StreamBadRequestError as e:
-            log(f"Stream error: {e}")
-            if active_limit > 1:
-                active_limit -= 1
-                time.sleep(1.5)
-                continue
-            break
-        except StreamRateLimitError as e:
-            reconnects += 1
-            if reconnects > MAX_RECONNECTS:
-                break
-            rem = deadline - datetime.now(USER_TZ).timestamp()
-            wait_sec = min(e.retry_after, max(0.0, rem))
-            if wait_sec <= 2:
-                break
-            log(f"Rate limit. Waiting {wait_sec:.1f}s...")
-            time.sleep(wait_sec)
-        except Exception as e:
-            log(f"Stream error: {e}")
-            reconnects += 1
-            if reconnects > MAX_RECONNECTS:
-                break
-            rem = deadline - datetime.now(USER_TZ).timestamp()
-            wait_sec = min(7.0, max(2.0, rem))
-            if wait_sec <= 1:
-                break
-            time.sleep(wait_sec)
-
-    log(f"{VERSION} finished.")
-    sys.stdout.flush()
-    os._exit(0)
-
-
-if __name__ == "__main__":
-    main()
+                            current["final
