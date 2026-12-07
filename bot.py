@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT JENERAL - ROMARIO PRO (ADX >= 23 + PULLBACK A + MOMENTUM B + S/R 20, M1 60s, UTC-5)
+# 1. PARAMÈT JENERAL - ROMARIO PRO (ADX >= 23 + IMPULSE PULLBACK + EMA 20/50 + S/R 20, M1 60s, UTC-5)
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -27,7 +27,8 @@ MAX_SIGNALS_PER_RUN = 1         # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
 MAX_STREAM_PAIRS = 5            # Siveye jiska 5 pè sou /v1/stream
 
-# Paramèt endikatè & estrateji Pullback + Momentum + S/R 20
+# Paramèt endikatè & estrateji Pullback + EMA 20/50 + S/R 20
+EMA_FAST_PERIOD = 20
 EMA_PERIOD = 50
 RSI_PERIOD = 14
 ADX_PERIOD = 14
@@ -37,12 +38,6 @@ CALL_RSI_MAX = 64.5
 
 PUT_RSI_MIN = 34.0
 PUT_RSI_MAX = 58.0
-
-MOMENTUM_ADX_MIN = 26.0
-MOM_CALL_RSI_MIN = 48.0
-MOM_CALL_RSI_MAX = 61.5
-MOM_PUT_RSI_MIN = 38.5
-MOM_PUT_RSI_MAX = 52.0
 
 ADX_MIN = 23.0                  # Bloke tout mache mou (< 23.0)
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
@@ -110,7 +105,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPullbackMomentum/4.2",
+            "User-Agent": "RomarioProPullbackEMA20/4.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -280,13 +275,12 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     emoji = "🟢" if signal_data["direction"] == "CALL" else "🔴"
     quote_str = format_price(entry_quote) if entry_quote is not None else format_price(signal_data["ref_quote"])
     trend_label = "Haussier" if signal_data["direction"] == "CALL" else "Baissier"
-    setup_tag = "Momentum" if "momentum" in signal_data.get("setup_reason", "") else "Pullback"
 
     return (
         f"🤖 {VERSION} — ULTRA STRONG 💎\n"
         f"{emoji} {signal_data['direction']} | {display_pair} (Payout: {payout:.0f}%)\n"
         f"📊 Konfyans: {signal_data['win_prob']}% | {signal_data['passed_rules']}/{signal_data['total_rules']} estrateji pase ✅\n"
-        f"📈 Tandans M1/M5: {trend_label} (ADX: {signal_data['adx']:.1f}) | RSI: {signal_data['rsi']:.1f} ({setup_tag})\n"
+        f"📈 Tandans M1/M5: {trend_label} (ADX: {signal_data['adx']:.1f}) | RSI: {signal_data['rsi']:.1f} (Pullback)\n"
         f"🎯 Kot: {quote_str}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)"
     )
@@ -302,7 +296,7 @@ def handle_otcharts_60s_result(pair, payout, is_win, entry_quote, exit_quote, se
 
 
 # =====================================================
-# 3. KALKIL EMA 50, RSI (14), AK ADX (14)
+# 3. KALKIL EMA 20, EMA 50, RSI (14), AK ADX (14)
 # =====================================================
 def calc_ema_aligned(values, period=EMA_PERIOD):
     n = len(values)
@@ -411,9 +405,9 @@ def calc_adx_latest(candles, period=ADX_PERIOD):
 
 
 # =====================================================
-# 4. EVALYASYON CHEMEN A (PULLBACK) + CHEMEN B (MOMENTUM) + S/R 20
+# 4. EVALYASYON PULLBACK + EMA 20/50 + S/R 20 + IMPULSE + 3 RÈG SEKIRITE
 # =====================================================
-def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None, prev_rsi=None):
+def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_ts=None):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
 
@@ -421,7 +415,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None, pre
         rem = int(max(1, PAIR_COOLDOWN_SECONDS - (now_ts - _pair_last_signal_ts[symbol])))
         return None, f"cooldown_active ({rem}s_left)"
 
-    if rsi is None or adx is None or ema50 is None or prev_rsi is None:
+    if rsi is None or adx is None or ema50 is None or ema20 is None:
         return None, "indicators_unavailable"
 
     if adx < ADX_MIN:
@@ -441,9 +435,10 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None, pre
     resistance_zone = highest_20 - (price_range * SR_MARGIN_RATIO)
     support_zone = lowest_20 + (price_range * SR_MARGIN_RATIO)
 
-    c_minus_1 = window[-1]  # Bouji aktyèl k ap fòme a
-    c_minus_2 = window[-2]  # Dènye bouji ki fèmen an
-    c_minus_3 = window[-3]  # Bouji anvan l lan
+    c_minus_1 = window[-1]
+    c_minus_2 = window[-2]
+    c_minus_3 = window[-3]
+    c_minus_4 = window[-4]
     price = c_minus_1["close"]
 
     prev_5 = window[-7:-2] if len(window) >= 7 else window[-6:-1]
@@ -464,52 +459,42 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None, pre
     if curr_body > (avg_body_5 * MAX_PULLBACK_BODY_MULT):
         return None, f"oversized_candle (body={curr_body:.6f}, max={avg_body_5 * MAX_PULLBACK_BODY_MULT:.6f})"
 
-    # --- CHEMEN A: CONFIRMATION PULLBACK (Apre yon ti respire) ---
-    pullback_call = (
-        (c_minus_3["close"] < c_minus_3["open"]) and                # 1. Bouji pullback wouj
-        (c_minus_2["close"] > c_minus_2["open"]) and                # 2. Bouji konfimasyon vèt
-        (c_minus_2["close"] > c_minus_3["open"]) and                # 3. Kase tèt bouji wouj la
-        (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX) and (rsi > prev_rsi)
+    valid_uptrend_pullback = (
+        (c_minus_2["close"] < c_minus_2["open"]) and
+        (c_minus_3["close"] > c_minus_3["open"]) and
+        (c_minus_4["close"] > c_minus_4["open"])
     )
 
-    pullback_put = (
-        (c_minus_3["close"] > c_minus_3["open"]) and                # 1. Bouji pullback vèt
-        (c_minus_2["close"] < c_minus_2["open"]) and                # 2. Bouji konfimasyon wouj
-        (c_minus_2["close"] < c_minus_3["open"]) and                # 3. Kase fon bouji vèt la
-        (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX) and (rsi < prev_rsi)
+    valid_downtrend_pullback = (
+        (c_minus_2["close"] > c_minus_2["open"]) and
+        (c_minus_3["close"] < c_minus_3["open"]) and
+        (c_minus_4["close"] < c_minus_4["open"])
     )
 
-    # --- CHEMEN B: TREND MOMENTUM (Lè tandans lan fò san pullback) ---
-    momentum_call = (
-        (adx >= MOMENTUM_ADX_MIN) and                               # Tandans fò
-        (c_minus_2["close"] > c_minus_2["open"]) and                # Dènye bouji a vèt pwòp
-        (c_minus_3["close"] > c_minus_3["open"]) and                # Bouji anvan l lan vèt tou
-        (MOM_CALL_RSI_MIN <= rsi <= MOM_CALL_RSI_MAX) and (rsi > prev_rsi)
-    )
-
-    momentum_put = (
-        (adx >= MOMENTUM_ADX_MIN) and                               # Tandans fò
-        (c_minus_2["close"] < c_minus_2["open"]) and                # Dènye bouji a wouj pwòp
-        (c_minus_3["close"] < c_minus_3["open"]) and                # Bouji anvan l lan wouj tou
-        (MOM_PUT_RSI_MIN <= rsi <= MOM_PUT_RSI_MAX) and (rsi < prev_rsi)
-    )
+    curr_wick_down = (min(c_minus_1["open"], c_minus_1["close"]) - c_minus_1["low"]) > 0
+    curr_wick_up = (c_minus_1["high"] - max(c_minus_1["open"], c_minus_1["close"])) > 0
 
     diag = (
-        f"PRICE={price:.6f} EMA50={ema50:.6f} RSI={rsi:.1f} (prev={prev_rsi:.1f}) ADX={adx:.1f} "
+        f"PRICE={price:.6f} EMA20={ema20:.6f} EMA50={ema50:.6f} RSI={rsi:.1f} ADX={adx:.1f} "
         f"SUP={support_zone:.6f} RES={resistance_zone:.6f}"
     )
 
-    # --- KONDISYON FINAL CALL & PUT ---
-    if price > ema50 and price < resistance_zone:
-        if pullback_call:
-            reason = "valid_pullback_call"
+    if price > ema20 and price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
+        if price >= resistance_zone:
+            return None, f"{diag} blocked_at_resistance"
+
+        if valid_uptrend_pullback or (
+            (c_minus_3["close"] > c_minus_3["open"]) and
+            (c_minus_4["close"] > c_minus_4["open"]) and
+            curr_wick_down and
+            (c_minus_1["close"] > c_minus_1["open"])
+        ):
             conf_pct = min(96, max(86, int(round(86 + min(8.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "CALL",
-                "setup_reason": reason,
+                "ema20": ema20,
                 "ema50": ema50,
                 "rsi": rsi,
-                "prev_rsi": prev_rsi,
                 "adx": adx,
                 "support_zone": support_zone,
                 "resistance_zone": resistance_zone,
@@ -518,36 +503,24 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None, pre
                 "total_rules": 6,
                 "ref_quote": price,
                 "candle_time": c_minus_1["time"]
-            }, f"{diag} {reason}"
-        elif momentum_call:
-            reason = "valid_momentum_call"
-            conf_pct = min(96, max(87, int(round(87 + min(8.0, (adx - MOMENTUM_ADX_MIN) / 3.0)))))
-            return {
-                "direction": "CALL",
-                "setup_reason": reason,
-                "ema50": ema50,
-                "rsi": rsi,
-                "prev_rsi": prev_rsi,
-                "adx": adx,
-                "support_zone": support_zone,
-                "resistance_zone": resistance_zone,
-                "win_prob": conf_pct,
-                "passed_rules": 6,
-                "total_rules": 6,
-                "ref_quote": price,
-                "candle_time": c_minus_1["time"]
-            }, f"{diag} {reason}"
+            }, f"{diag} valid_pullback_call"
 
-    if price < ema50 and price > support_zone:
-        if pullback_put:
-            reason = "valid_pullback_put"
+    if price < ema20 and price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
+        if price <= support_zone:
+            return None, f"{diag} blocked_at_support"
+
+        if valid_downtrend_pullback or (
+            (c_minus_3["close"] < c_minus_3["open"]) and
+            (c_minus_4["close"] < c_minus_4["open"]) and
+            curr_wick_up and
+            (c_minus_1["close"] < c_minus_1["open"])
+        ):
             conf_pct = min(96, max(86, int(round(86 + min(8.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "PUT",
-                "setup_reason": reason,
+                "ema20": ema20,
                 "ema50": ema50,
                 "rsi": rsi,
-                "prev_rsi": prev_rsi,
                 "adx": adx,
                 "support_zone": support_zone,
                 "resistance_zone": resistance_zone,
@@ -556,27 +529,9 @@ def check_pullback_setup(candles, rsi, adx, ema50, symbol=None, now_ts=None, pre
                 "total_rules": 6,
                 "ref_quote": price,
                 "candle_time": c_minus_1["time"]
-            }, f"{diag} {reason}"
-        elif momentum_put:
-            reason = "valid_momentum_put"
-            conf_pct = min(96, max(87, int(round(87 + min(8.0, (adx - MOMENTUM_ADX_MIN) / 3.0)))))
-            return {
-                "direction": "PUT",
-                "setup_reason": reason,
-                "ema50": ema50,
-                "rsi": rsi,
-                "prev_rsi": prev_rsi,
-                "adx": adx,
-                "support_zone": support_zone,
-                "resistance_zone": resistance_zone,
-                "win_prob": conf_pct,
-                "passed_rules": 6,
-                "total_rules": 6,
-                "ref_quote": price,
-                "candle_time": c_minus_1["time"]
-            }, f"{diag} {reason}"
+            }, f"{diag} valid_pullback_put"
 
-    return None, f"{diag} no_pullback_or_momentum_setup"
+    return None, f"{diag} no_pullback_setup"
 
 
 def evaluate_candles_pullback(candles, symbol=None, now_ts=None):
@@ -585,20 +540,19 @@ def evaluate_candles_pullback(candles, symbol=None, now_ts=None):
 
     window = candles[-100:] if len(candles) >= 100 else candles
     closes = [c["close"] for c in window]
-    ema_vals = calc_ema_aligned(closes, EMA_PERIOD)
+    ema20_vals = calc_ema_aligned(closes, EMA_FAST_PERIOD)
+    ema50_vals = calc_ema_aligned(closes, EMA_PERIOD)
     rsi_vals = calc_rsi_aligned(closes, RSI_PERIOD)
     adx_val = calc_adx_latest(window, ADX_PERIOD)
-
-    prev_rsi_val = rsi_vals[-2] if len(rsi_vals) >= 2 else None
 
     return check_pullback_setup(
         window,
         rsi=rsi_vals[-1],
         adx=adx_val,
-        ema50=ema_vals[-1],
+        ema50=ema50_vals[-1],
+        ema20=ema20_vals[-1],
         symbol=symbol,
-        now_ts=now_ts,
-        prev_rsi=prev_rsi_val
+        now_ts=now_ts
     )
 
 
@@ -788,8 +742,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             }
             locked_order = None
             log(
-                f"{sym}: SENT FINAL SIGNAL {signal_data['direction']} [{signal_data.get('setup_reason', '')}] "
-                f"(EMA50={signal_data['ema50']:.6f}, RSI={signal_data['rsi']:.1f}, ADX={signal_data['adx']:.1f}) "
+                f"{sym}: SENT FINAL SIGNAL {signal_data['direction']} "
+                f"(EMA20={signal_data['ema20']:.6f}, EMA50={signal_data['ema50']:.6f}, RSI={signal_data['rsi']:.1f}, ADX={signal_data['adx']:.1f}) "
                 f"-> Next Candle {entry_time_str}"
             )
             return True
