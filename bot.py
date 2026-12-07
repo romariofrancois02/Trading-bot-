@@ -41,11 +41,13 @@ PUT_RSI_MIN = 34.0
 PUT_RSI_MAX = 58.0
 
 ADX_MIN = 23.0                  # Bloke tout mache mou (< 23.0)
+PATH1_ADX_MIN = 25.0            # Chemen 1: Gwo tandans + Pullback klasik (ADX >= 25)
+PATH2_ADX_MIN = 24.0            # Chemen 2: 2+ vòt POC/Levels + EMA 20/50 (ADX >= 24)
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 
 # Paramèt 4 estrateji Kod 2 yo (AUTO_CHART, LEVELS_PLUS, POC_30, POC_120)
-MIN_STRATEGIES_PASS = 2         # Omwen 2 (oswa 3) nan 4 estrateji yo dwe dakò
+MIN_STRATEGIES_PASS = 2         # Chemen 2 mande omwen 2 nan 4 estrateji yo dakò
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -117,7 +119,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProAllStrategies/6.2",
+            "User-Agent": "RomarioProAllStrategies/6.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -289,11 +291,12 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     trend_label = "Haussier" if signal_data["direction"] == "CALL" else "Baissier"
     votes = signal_data.get("votes", {})
     vote_text = " | ".join(f"{k}:{v or '-'}" for k, v in votes.items())
+    route_label = signal_data.get("route", "OR")
 
     return (
         f"🤖 {VERSION} — ULTRA STRONG 💎\n"
         f"{emoji} {signal_data['direction']} | {display_pair} (Payout: {payout:.0f}%)\n"
-        f"📊 Konfyans: {signal_data['win_prob']}% | {signal_data['passed_rules']}/{signal_data['total_rules']} estrateji pase ✅\n"
+        f"📊 Konfyans: {signal_data['win_prob']}% | {signal_data['passed_rules']}/{signal_data['total_rules']} estrateji pase ✅ ({route_label})\n"
         f"📈 Tandans M1/M5: {trend_label} (ADX: {signal_data['adx']:.1f}) | RSI: {signal_data['rsi']:.1f}\n"
         f"🧭 {vote_text}\n"
         f"🎯 Kot: {quote_str}\n"
@@ -528,7 +531,7 @@ def poc120_signal(candles):
 
 
 # =====================================================
-# 4. EVALYASYON TOUT ESTRATEJI ANSANM
+# 4. EVALYASYON TOUT ESTRATEJI ANSANM (LOJIK OR: CHEMEN 1 OSWA CHEMEN 2)
 # =====================================================
 def has_level_opposition(votes, target_direction):
     """Bloke siyal la si POC_120, POC_30, oswa LEVELS_PLUS vote nan sans kontrè a."""
@@ -602,16 +605,23 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
         (c_minus_2["close"] < c_minus_2["open"]) and
         (c_minus_3["close"] > c_minus_3["open"]) and
         (c_minus_4["close"] > c_minus_4["open"])
+    ) or (
+        (c_minus_3["close"] > c_minus_3["open"]) and
+        (c_minus_4["close"] > c_minus_4["open"]) and
+        ((min(c_minus_1["open"], c_minus_1["close"]) - c_minus_1["low"]) > 0) and
+        (c_minus_1["close"] > c_minus_1["open"])
     )
 
     valid_downtrend_pullback = (
         (c_minus_2["close"] > c_minus_2["open"]) and
         (c_minus_3["close"] < c_minus_3["open"]) and
         (c_minus_4["close"] < c_minus_4["open"])
+    ) or (
+        (c_minus_3["close"] < c_minus_3["open"]) and
+        (c_minus_4["close"] < c_minus_4["open"]) and
+        ((c_minus_1["high"] - max(c_minus_1["open"], c_minus_1["close"])) > 0) and
+        (c_minus_1["close"] < c_minus_1["open"])
     )
-
-    curr_wick_down = (min(c_minus_1["open"], c_minus_1["close"]) - c_minus_1["low"]) > 0
-    curr_wick_up = (c_minus_1["high"] - max(c_minus_1["open"], c_minus_1["close"])) > 0
 
     vote_summary = " ".join(f"{k}={v or '-'}" for k, v in votes.items())
     diag = (
@@ -619,26 +629,29 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
         f"SUP={support_zone:.6f} RES={resistance_zone:.6f} [{vote_summary}]"
     )
 
+    # --- TCHEKE POU CALL ---
     if price > ema20 and price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
         agree_count = sum(1 for v in votes.values() if v == "CALL")
         opposed_by = has_level_opposition(votes, "CALL")
         if opposed_by is not None:
             return None, f"{diag} opposed_by_{opposed_by}"
-        if agree_count < MIN_STRATEGIES_PASS:
-            return None, f"{diag} need_{MIN_STRATEGIES_PASS}_votes_got_{agree_count}"
         if price >= resistance_zone and votes["LEVELS_PLUS"] != "CALL":
             return None, f"{diag} blocked_at_resistance"
 
-        if valid_uptrend_pullback or agree_count >= MIN_STRATEGIES_PASS or (
-            (c_minus_3["close"] > c_minus_3["open"]) and
-            (c_minus_4["close"] > c_minus_4["open"]) and
-            curr_wick_down and
-            (c_minus_1["close"] > c_minus_1["open"])
-        ):
+        # Chemen 1 (OR): Gwo tandans + Pullback klasik + ADX >= 25 + RSI bon (menm avèk 0 oswa 1 vòt)
+        path1_ok = valid_uptrend_pullback and (adx >= PATH1_ADX_MIN)
+        # Chemen 2 (OR): Omwen 2 vòt POC/Levels + EMA 20/50 + ADX >= 24
+        path2_ok = (agree_count >= MIN_STRATEGIES_PASS) and (adx >= PATH2_ADX_MIN)
+
+        if path1_ok or path2_ok:
+            route = "CHEMEN_1_PULLBACK" if path1_ok else "CHEMEN_2_POC_LEVELS"
+            if path1_ok and path2_ok:
+                route = "CHEMEN_1+2_CONFLUENCE"
             passed = 6 + agree_count
             conf_pct = min(98, max(86, int(round(85 + (agree_count * 2.5) + min(5.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "CALL",
+                "route": route,
                 "ema20": ema20,
                 "ema50": ema50,
                 "rsi": rsi,
@@ -651,28 +664,31 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
                 "total_rules": 10,
                 "ref_quote": price,
                 "candle_time": c_minus_1["time"]
-            }, f"{diag} valid_pullback_call"
+            }, f"{diag} valid_call_{route.lower()}"
 
+    # --- TCHEKE POU PUT ---
     if price < ema20 and price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
         agree_count = sum(1 for v in votes.values() if v == "PUT")
         opposed_by = has_level_opposition(votes, "PUT")
         if opposed_by is not None:
             return None, f"{diag} opposed_by_{opposed_by}"
-        if agree_count < MIN_STRATEGIES_PASS:
-            return None, f"{diag} need_{MIN_STRATEGIES_PASS}_votes_got_{agree_count}"
         if price <= support_zone and votes["LEVELS_PLUS"] != "PUT":
             return None, f"{diag} blocked_at_support"
 
-        if valid_downtrend_pullback or agree_count >= MIN_STRATEGIES_PASS or (
-            (c_minus_3["close"] < c_minus_3["open"]) and
-            (c_minus_4["close"] < c_minus_4["open"]) and
-            curr_wick_up and
-            (c_minus_1["close"] < c_minus_1["open"])
-        ):
+        # Chemen 1 (OR): Gwo tandans + Pullback klasik + ADX >= 25 + RSI bon (menm avèk 0 oswa 1 vòt)
+        path1_ok = valid_downtrend_pullback and (adx >= PATH1_ADX_MIN)
+        # Chemen 2 (OR): Omwen 2 vòt POC/Levels + EMA 20/50 + ADX >= 24
+        path2_ok = (agree_count >= MIN_STRATEGIES_PASS) and (adx >= PATH2_ADX_MIN)
+
+        if path1_ok or path2_ok:
+            route = "CHEMEN_1_PULLBACK" if path1_ok else "CHEMEN_2_POC_LEVELS"
+            if path1_ok and path2_ok:
+                route = "CHEMEN_1+2_CONFLUENCE"
             passed = 6 + agree_count
             conf_pct = min(98, max(86, int(round(85 + (agree_count * 2.5) + min(5.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "PUT",
+                "route": route,
                 "ema20": ema20,
                 "ema50": ema50,
                 "rsi": rsi,
@@ -685,7 +701,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
                 "total_rules": 10,
                 "ref_quote": price,
                 "candle_time": c_minus_1["time"]
-            }, f"{diag} valid_pullback_put"
+            }, f"{diag} valid_put_{route.lower()}"
 
     return None, f"{diag} no_pullback_setup"
 
@@ -924,7 +940,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             }
             locked_order = None
             log(
-                f"{sym}: SENT FINAL SIGNAL {signal_data['direction']} "
+                f"{sym}: SENT FINAL SIGNAL {signal_data['direction']} [{signal_data.get('route')}] "
                 f"(EMA20={signal_data['ema20']:.6f}, EMA50={signal_data['ema50']:.6f}, RSI={signal_data['rsi']:.1f}, "
                 f"ADX={signal_data['adx']:.1f}, VOTES={signal_data.get('votes')}) "
                 f"-> Next Candle {entry_time_str}"
