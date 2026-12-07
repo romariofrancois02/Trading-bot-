@@ -35,14 +35,14 @@ RSI_PERIOD = 14
 ADX_PERIOD = 14
 
 CALL_RSI_MIN = 42.0
-CALL_RSI_MAX = 64.5
+CALL_RSI_MAX = 62.5             # Bloke CALL ki deja twò wo
 
-PUT_RSI_MIN = 34.0
+PUT_RSI_MIN = 38.5              # Bloke PUT ki deja twò ba (tankou 36.7)
 PUT_RSI_MAX = 58.0
 
 ADX_MIN = 23.0                  # Bloke tout mache mou (< 23.0)
-PATH1_ADX_MIN = 25.0            # Chemen 1: Gwo tandans + Pullback klasik (ADX >= 25)
-PATH2_ADX_MIN = 24.0            # Chemen 2: 2+ vòt POC/Levels + EMA 20/50 (ADX >= 24)
+PATH1_ADX_MIN = 25.0            # Chemen 1: Gwo tandans + Pullback klasik + >= 1 vòt (ADX >= 25)
+PATH2_ADX_MIN = 24.0            # Chemen 2: >= 2 vòt POC/Levels + EMA 20/50 (ADX >= 24)
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 
@@ -119,7 +119,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProAllStrategies/6.3",
+            "User-Agent": "RomarioProAllStrategies/6.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -291,7 +291,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     trend_label = "Haussier" if signal_data["direction"] == "CALL" else "Baissier"
     votes = signal_data.get("votes", {})
     vote_text = " | ".join(f"{k}:{v or '-'}" for k, v in votes.items())
-    route_label = signal_data.get("route", "OR")
+    route_label = signal_data.get("route", "valid_hybrid_signal")
 
     return (
         f"🤖 {VERSION} — ULTRA STRONG 💎\n"
@@ -531,7 +531,7 @@ def poc120_signal(candles):
 
 
 # =====================================================
-# 4. EVALYASYON TOUT ESTRATEJI ANSANM (LOJIK OR: CHEMEN 1 OSWA CHEMEN 2)
+# 4. EVALYASYON TOUT ESTRATEJI ANSANM (LOJIK IBRID OR)
 # =====================================================
 def has_level_opposition(votes, target_direction):
     """Bloke siyal la si POC_120, POC_30, oswa LEVELS_PLUS vote nan sans kontrè a."""
@@ -601,7 +601,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
         "POC_120": poc120_signal(candles)
     }
 
-    valid_uptrend_pullback = (
+    has_valid_uptrend_pullback = (
         (c_minus_2["close"] < c_minus_2["open"]) and
         (c_minus_3["close"] > c_minus_3["open"]) and
         (c_minus_4["close"] > c_minus_4["open"])
@@ -612,7 +612,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
         (c_minus_1["close"] > c_minus_1["open"])
     )
 
-    valid_downtrend_pullback = (
+    has_valid_downtrend_pullback = (
         (c_minus_2["close"] > c_minus_2["open"]) and
         (c_minus_3["close"] < c_minus_3["open"]) and
         (c_minus_4["close"] < c_minus_4["open"])
@@ -631,27 +631,22 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
 
     # --- TCHEKE POU CALL ---
     if price > ema20 and price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
-        agree_count = sum(1 for v in votes.values() if v == "CALL")
+        poc_votes = sum(1 for v in votes.values() if v == "CALL")
         opposed_by = has_level_opposition(votes, "CALL")
         if opposed_by is not None:
             return None, f"{diag} opposed_by_{opposed_by}"
         if price >= resistance_zone and votes["LEVELS_PLUS"] != "CALL":
             return None, f"{diag} blocked_at_resistance"
 
-        # Chemen 1 (OR): Gwo tandans + Pullback klasik + ADX >= 25 + RSI bon (menm avèk 0 oswa 1 vòt)
-        path1_ok = valid_uptrend_pullback and (adx >= PATH1_ADX_MIN)
-        # Chemen 2 (OR): Omwen 2 vòt POC/Levels + EMA 20/50 + ADX >= 24
-        path2_ok = (agree_count >= MIN_STRATEGIES_PASS) and (adx >= PATH2_ADX_MIN)
-
-        if path1_ok or path2_ok:
-            route = "CHEMEN_1_PULLBACK" if path1_ok else "CHEMEN_2_POC_LEVELS"
-            if path1_ok and path2_ok:
-                route = "CHEMEN_1+2_CONFLUENCE"
-            passed = 6 + agree_count
-            conf_pct = min(98, max(86, int(round(85 + (agree_count * 2.5) + min(5.0, (adx - ADX_MIN) / 3.0)))))
+        # Mande omwen 1 konfimasyon pami 4 estrateji nivo yo (pou 🧭 pa janm tout vid)
+        if (has_valid_uptrend_pullback and adx >= PATH1_ADX_MIN and poc_votes >= 1) or (
+            poc_votes >= MIN_STRATEGIES_PASS and adx >= PATH2_ADX_MIN
+        ):
+            passed = 6 + poc_votes
+            conf_pct = min(98, max(86, int(round(85 + (poc_votes * 2.5) + min(5.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "CALL",
-                "route": route,
+                "route": "valid_hybrid_signal",
                 "ema20": ema20,
                 "ema50": ema50,
                 "rsi": rsi,
@@ -664,31 +659,26 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
                 "total_rules": 10,
                 "ref_quote": price,
                 "candle_time": c_minus_1["time"]
-            }, f"{diag} valid_call_{route.lower()}"
+            }, f"{diag} valid_hybrid_signal"
 
     # --- TCHEKE POU PUT ---
     if price < ema20 and price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
-        agree_count = sum(1 for v in votes.values() if v == "PUT")
+        poc_votes = sum(1 for v in votes.values() if v == "PUT")
         opposed_by = has_level_opposition(votes, "PUT")
         if opposed_by is not None:
             return None, f"{diag} opposed_by_{opposed_by}"
         if price <= support_zone and votes["LEVELS_PLUS"] != "PUT":
             return None, f"{diag} blocked_at_support"
 
-        # Chemen 1 (OR): Gwo tandans + Pullback klasik + ADX >= 25 + RSI bon (menm avèk 0 oswa 1 vòt)
-        path1_ok = valid_downtrend_pullback and (adx >= PATH1_ADX_MIN)
-        # Chemen 2 (OR): Omwen 2 vòt POC/Levels + EMA 20/50 + ADX >= 24
-        path2_ok = (agree_count >= MIN_STRATEGIES_PASS) and (adx >= PATH2_ADX_MIN)
-
-        if path1_ok or path2_ok:
-            route = "CHEMEN_1_PULLBACK" if path1_ok else "CHEMEN_2_POC_LEVELS"
-            if path1_ok and path2_ok:
-                route = "CHEMEN_1+2_CONFLUENCE"
-            passed = 6 + agree_count
-            conf_pct = min(98, max(86, int(round(85 + (agree_count * 2.5) + min(5.0, (adx - ADX_MIN) / 3.0)))))
+        # Mande omwen 1 konfimasyon pami 4 estrateji nivo yo (pou 🧭 pa janm tout vid)
+        if (has_valid_downtrend_pullback and adx >= PATH1_ADX_MIN and poc_votes >= 1) or (
+            poc_votes >= MIN_STRATEGIES_PASS and adx >= PATH2_ADX_MIN
+        ):
+            passed = 6 + poc_votes
+            conf_pct = min(98, max(86, int(round(85 + (poc_votes * 2.5) + min(5.0, (adx - ADX_MIN) / 3.0)))))
             return {
                 "direction": "PUT",
-                "route": route,
+                "route": "valid_hybrid_signal",
                 "ema20": ema20,
                 "ema50": ema50,
                 "rsi": rsi,
@@ -701,7 +691,7 @@ def check_pullback_setup(candles, rsi, adx, ema50, ema20=None, symbol=None, now_
                 "total_rules": 10,
                 "ref_quote": price,
                 "candle_time": c_minus_1["time"]
-            }, f"{diag} valid_put_{route.lower()}"
+            }, f"{diag} valid_hybrid_signal"
 
     return None, f"{diag} no_pullback_setup"
 
