@@ -11,6 +11,7 @@ from datetime import datetime, timezone, timedelta
 # =====================================================
 # ROMARIO PRO — OTC M1 / EXPIRATION 60s
 # Estrateji: Auto Chart + Levels+ + POC 30 + POC 120 + EMA 9/21
+# Gadyen: 2/5 vòt + ADX >= 23.5 + EMA 20/50 + RSI [38.5, 62.5]
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -39,10 +40,19 @@ EMA_FAST_PERIOD = 9
 EMA_SLOW_PERIOD = 21
 LEVEL_TOUCH_TOLERANCE = 0.0015
 
+# Trend & momentum guard settings
+EMA_TREND_FAST = 20
+EMA_TREND_SLOW = 50
+RSI_PERIOD = 14
+RSI_MIN = 38.5
+RSI_MAX = 62.5
+ADX_PERIOD = 14
+ADX_MIN = 23.5
+
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 1.0
+CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
@@ -56,7 +66,7 @@ LOSS_COOLDOWN_SECONDS = 1800
 
 API_CONNECT_TIMEOUT = 4
 API_READ_TIMEOUT = 10
-TELEGRAM_ATTEMPTS = 1
+TELEGRAM_ATTEMPTS = 3
 TELEGRAM_TIMEOUT = (2, 5)
 USER_TZ = timezone(timedelta(hours=-5))
 
@@ -95,7 +105,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-5Strategy/1.0",
+            "User-Agent": "RomarioPro-5Strategy/1.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -234,11 +244,18 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     quote = entry_quote if entry_quote is not None else signal_data["ref_quote"]
     votes = signal_data["votes"]
     vote_text = " | ".join(f"{k}:{v or '-'}" for k, v in votes.items())
+    guards = signal_data.get("guards", {})
+    guard_text = (
+        f"ADX:{guards.get('adx', 0):.1f} | "
+        f"EMA20/50:{guards.get('ema20_50', '-')} | "
+        f"RSI:{guards.get('rsi', 0):.1f}"
+    )
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"📊 Estrateji dakò: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
         f"🧭 {vote_text}\n"
+        f"🛡️ {guard_text}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -385,6 +402,126 @@ def ema_9_21_signal(candles):
     return None
 
 
+# =====================================================
+# GUARDS — ADX >= 23.5, EMA 20/50, RSI [38.5, 62.5]
+# =====================================================
+def calculate_rsi(closes, period=RSI_PERIOD):
+    if len(closes) < period + 1:
+        return None
+    gains = []
+    losses = []
+    for i in range(1, len(closes)):
+        diff = float(closes[i]) - float(closes[i - 1])
+        gains.append(max(0.0, diff))
+        losses.append(max(0.0, -diff))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def calculate_adx(candles, period=ADX_PERIOD):
+    if len(candles) < (period * 2) + 1:
+        return None
+    tr_list = []
+    plus_dm_list = []
+    minus_dm_list = []
+    for i in range(1, len(candles)):
+        prev_c = candles[i - 1]
+        curr_c = candles[i]
+        high = float(curr_c["high"])
+        low = float(curr_c["low"])
+        prev_close = float(prev_c["close"])
+        prev_high = float(prev_c["high"])
+        prev_low = float(prev_c["low"])
+
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        up_move = high - prev_high
+        down_move = prev_low - low
+
+        plus_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
+
+        tr_list.append(tr)
+        plus_dm_list.append(plus_dm)
+        minus_dm_list.append(minus_dm)
+
+    if len(tr_list) < period:
+        return None
+
+    atr = sum(tr_list[:period])
+    plus_dm_sm = sum(plus_dm_list[:period])
+    minus_dm_sm = sum(minus_dm_list[:period])
+
+    dx_values = []
+
+    def compute_dx(atr_val, p_val, m_val):
+        if atr_val <= 0:
+            return 0.0
+        plus_di = 100.0 * (p_val / atr_val)
+        minus_di = 100.0 * (m_val / atr_val)
+        di_sum = plus_di + minus_di
+        if di_sum <= 0:
+            return 0.0
+        return 100.0 * abs(plus_di - minus_di) / di_sum
+
+    dx_values.append(compute_dx(atr, plus_dm_sm, minus_dm_sm))
+
+    for i in range(period, len(tr_list)):
+        atr = atr - (atr / period) + tr_list[i]
+        plus_dm_sm = plus_dm_sm - (plus_dm_sm / period) + plus_dm_list[i]
+        minus_dm_sm = minus_dm_sm - (minus_dm_sm / period) + minus_dm_list[i]
+        dx_values.append(compute_dx(atr, plus_dm_sm, minus_dm_sm))
+
+    if len(dx_values) < period:
+        return None
+
+    adx = sum(dx_values[:period]) / period
+    for dx in dx_values[period:]:
+        adx = ((adx * (period - 1)) + dx) / period
+    return adx
+
+
+def check_trend_guards(candles, direction):
+    if len(candles) < max(EMA_TREND_SLOW, RSI_PERIOD + 1, (ADX_PERIOD * 2) + 1):
+        return False, "guard_insufficient_data", {}
+
+    closes = [float(c["close"]) for c in candles]
+    ema20 = calculate_ema(closes, EMA_TREND_FAST)
+    ema50 = calculate_ema(closes, EMA_TREND_SLOW)
+    rsi14 = calculate_rsi(closes, RSI_PERIOD)
+    adx14 = calculate_adx(candles, ADX_PERIOD)
+
+    if ema20 is None or ema50 is None or rsi14 is None or adx14 is None:
+        return False, "guard_calc_none", {}
+
+    ema20_50_dir = "CALL" if ema20 > ema50 else ("PUT" if ema20 < ema50 else "FLAT")
+    meta = {
+        "adx": round(adx14, 2),
+        "ema20_50": ema20_50_dir,
+        "rsi": round(rsi14, 2),
+    }
+
+    reasons = []
+    if adx14 < ADX_MIN:
+        reasons.append(f"ADX={adx14:.1f}<{ADX_MIN}")
+    if not (RSI_MIN <= rsi14 <= RSI_MAX):
+        reasons.append(f"RSI={rsi14:.1f}∉[{RSI_MIN},{RSI_MAX}]")
+    if direction == "CALL" and not (ema20 > ema50):
+        reasons.append("EMA20<=EMA50")
+    elif direction == "PUT" and not (ema20 < ema50):
+        reasons.append("EMA20>=EMA50")
+
+    if reasons:
+        return False, "GUARD_BLOCKED | " + " & ".join(reasons), meta
+    return True, "GUARD_OK", meta
+
+
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     """Kept same function name so the existing streaming code can call it."""
     if len(candles) < MIN_CANDLES:
@@ -408,6 +545,11 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         direction, passed = "PUT", put_votes
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
+
+    guards_ok, guard_msg, guard_meta = check_trend_guards(candles, direction)
+    if not guards_ok:
+        return None, f"{guard_msg} | {direction} votes={passed}/{TOTAL_STRATEGIES} | {votes}"
+
     last = candles[-1]
     return {
         "direction": direction,
@@ -416,8 +558,9 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         "total_rules": TOTAL_STRATEGIES,
         "ref_quote": last["close"],
         "candle_time": last["time"],
-        "votes": votes
-    }, f"VALID_{direction} | votes={passed}/{TOTAL_STRATEGIES} | {votes}"
+        "votes": votes,
+        "guards": guard_meta,
+    }, f"VALID_{direction} | votes={passed}/{TOTAL_STRATEGIES} | {guard_msg} | {votes}"
 
 
 def score_setup_quality(candles):
