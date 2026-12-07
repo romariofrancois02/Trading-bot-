@@ -28,7 +28,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
 # Strategy settings
-MIN_STRATEGIES_PASS = 2       # At least 2 strategies must agree, with zero opposite votes
+MIN_STRATEGIES_PASS = 3       # At least 2 strategies must agree, with zero opposite votes
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -39,7 +39,7 @@ LEVEL_TOUCH_TOLERANCE = 0.0015
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 3.0
+CONFIRM_WINDOW_MAX = 2.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
