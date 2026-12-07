@@ -28,7 +28,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
 # Strategy settings
-MIN_STRATEGIES_PASS = 3       # At least 3 of 4 strategies must agree
+MIN_STRATEGIES_PASS = 2       # At least 2 strategies must agree, with zero opposite votes
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -369,9 +369,11 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     }
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
-    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
+    # Require at least two votes in one direction and NO opposing votes.
+    # Example: 2 CALL + 0 PUT qualifies; 2 CALL + 1 PUT does not.
+    if call_votes >= MIN_STRATEGIES_PASS and put_votes == 0:
         direction, passed = "CALL", call_votes
-    elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
+    elif put_votes >= MIN_STRATEGIES_PASS and call_votes == 0:
         direction, passed = "PUT", put_votes
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
