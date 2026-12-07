@@ -21,7 +21,7 @@ EXPIRATION = 60                 # Ekspirasyon 60 segonn (1 minit)
 MIN_PAYOUT = 92.0               # Sèlman mache ki gen 92%+ payout sou OTC
 PRE_ALERT_MAX = 20.0            # Voye PREPARE nan dènye 6s–20s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 3.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
+CONFIRM_WINDOW_MAX = 2.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1         # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
@@ -40,7 +40,7 @@ CALL_RSI_MAX = 64.5
 PUT_RSI_MIN = 34.0
 PUT_RSI_MAX = 58.0
 
-ADX_MIN = 23.0                  # Bloke tout mache mou (< 23.0)
+ADX_MIN = 24.0                  # Bloke tout mache mou (< 23.0)
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 
