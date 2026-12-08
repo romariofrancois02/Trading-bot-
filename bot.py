@@ -13,7 +13,7 @@ from datetime import datetime, timezone, timedelta
 # Estrateji: Auto Chart + Levels+ + POC 30 + POC 120
 # Manual alerts only. No automatic trading.
 # =====================================================
-VERSION = "ROMARIO PRO"
+VERSION = "ROMARIO PRO OTC STOCKS + FOREX"
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 TIMEFRAME = 60
@@ -43,13 +43,20 @@ PRE_ALERT_MIN = 6.0
 CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 0.0
 
-# Pair filtering and cooldown
-MAJOR_CURRENCIES = {"USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"}
-TOXIC_CURRENCIES = (
-    "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "CNY", "THB",
-    "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "PKR", "UAH",
-    "JOD", "YER", "BDT", "DZD", "ARS", "COP", "EGP", "KES", "MAD", "PHP", "VND"
-)
+# Accept stocks/equities and all currency pairs (major and exotic).
+# Crypto, indices and commodities are excluded when OTCharts identifies their class.
+CURRENCY_CODES = {
+    "USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD", "TRY", "ZAR",
+    "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "CNY", "THB", "HUF", "SEK",
+    "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "PKR", "UAH", "JOD", "YER",
+    "BDT", "DZD", "ARS", "COP", "EGP", "KES", "MAD", "PHP", "VND", "SGD",
+    "HKD", "TWD", "KRW", "SAR", "AED", "QAR", "KWD", "ILS", "DKK", "CZK",
+    "RON", "BGN", "HRK", "ISK"
+}
+CRYPTO_CODES = {
+    "BTC", "ETH", "LTC", "XRP", "BCH", "ADA", "DOGE", "SOL", "DOT", "BNB",
+    "AVAX", "TRX", "XLM", "ETC", "LINK", "SHIB", "TON", "NEAR", "ATOM"
+}
 LOSS_COOLDOWN_SECONDS = 1800
 
 API_CONNECT_TIMEOUT = 4
@@ -115,13 +122,9 @@ def format_display_pair(symbol):
     return raw
 
 
-def is_stock_symbol(item):
-    """
-    Stock/equity-only filter.
-    Prefer explicit asset-class metadata from OTCharts when available.
-    If metadata is absent, accept alphabetic ticker symbols (1-6 letters)
-    while rejecting known FX pairs and common crypto tickers.
-    """
+
+def is_allowed_asset(item):
+    """Allow equities/stocks and Forex currency pairs; reject other classes when known."""
     if isinstance(item, str):
         symbol = item.strip()
         metadata = {}
@@ -130,60 +133,32 @@ def is_stock_symbol(item):
         metadata = item
     else:
         return False
-
     if not symbol:
         return False
 
-    # Use explicit market classification whenever OTCharts supplies it.
-    class_value = ""
-    for key in ("asset_type", "assetClass", "asset_class", "category",
-                "type", "instrument_type", "kind", "market"):
-        value = metadata.get(key)
-        if value is not None:
-            class_value += " " + str(value).lower()
-
+    class_value = " ".join(
+        str(metadata.get(key, ""))
+        for key in ("asset_type", "assetClass", "asset_class", "category",
+                    "type", "instrument_type", "kind", "market")
+    ).lower()
     if class_value:
-        if any(word in class_value for word in
-               ("stock", "equity", "share", "shares", "shares cfd")):
+        if any(word in class_value for word in ("stock", "equity", "share")):
+            return True
+        if any(word in class_value for word in ("forex", "foreign exchange", "currency")):
             return True
         if any(word in class_value for word in
-               ("forex", "foreign exchange", "currency", "crypto",
-                "cryptocurrency", "digital asset", "index", "indices",
-                "commodity", "commodities")):
+               ("crypto", "digital asset", "index", "indices", "commodity", "commodities")):
             return False
 
     base = symbol.upper().replace("_OTC", "").replace("-OTC", "")
     base = base.replace("/", "").replace("#", "").strip()
-
-    # Only plain alphabetic tickers are accepted in fallback mode.
-    if not (1 <= len(base) <= 6 and base.isalpha()):
-        return False
-
-    currencies = {
-        "USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD",
-        "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH",
-        "CNY", "THB", "HUF", "SEK", "NOK", "MYR", "SYP", "NGN",
-        "IDR", "OMR", "PKR", "UAH", "JOD", "YER", "BDT", "DZD",
-        "ARS", "COP", "EGP", "KES", "MAD", "PHP", "VND", "SGD",
-        "HKD", "TWD", "KRW", "SAR", "AED", "QAR", "KWD", "ILS"
-    }
-    crypto_codes = {
-        "BTC", "ETH", "LTC", "XRP", "BCH", "ADA", "DOGE", "SOL",
-        "DOT", "BNB", "AVAX", "TRX", "XLM", "ETC", "LINK"
-    }
-
-    # Reject six-character FX pairs such as EURUSD and GBPJPY.
-    if len(base) == 6 and base[:3] in currencies and base[3:] in currencies:
-        return False
-
-    # Reject common crypto-vs-fiat and crypto-vs-crypto symbols.
-    if len(base) >= 6:
-        if base[:3] in crypto_codes or base[:4] in crypto_codes:
-            return False
-        if base[-3:] in crypto_codes or base[-4:] in crypto_codes:
-            return False
-
-    return True
+    # Forex: accept any pair composed of two recognized currency codes.
+    if len(base) == 6 and base[:3] in CURRENCY_CODES and base[3:] in CURRENCY_CODES:
+        return True
+    # Stocks: fallback for ticker-style symbols when OTCharts omits class metadata.
+    if base.isalpha() and 1 <= len(base) <= 6 and base not in CRYPTO_CODES:
+        return True
+    return False
 
 
 def compute_entry_timestamp(bar_time):
@@ -470,7 +445,7 @@ def get_eligible_symbols():
     eligible, seen = [], set()
     for item in data.get("symbols", []):
         symbol = (item.get("symbol") or "").strip()
-        if not symbol or symbol in seen or not is_stock_symbol(item):
+        if not symbol or symbol in seen or not is_allowed_asset(item):
             continue
         if item.get("open") is False:
             continue
@@ -509,7 +484,7 @@ def get_candles(symbol):
 
 def download_all_histories(eligible):
     histories, ranked = {}, []
-    log(f"Scanning {len(eligible)} OTC STOCKS with payout >= {MIN_PAYOUT:.0f}%")
+    log(f"Scanning {len(eligible)} OTC stocks + Forex pairs with payout >= {MIN_PAYOUT:.0f}%")
     def fetch(item):
         candles = get_candles(item["symbol"])
         enriched = dict(item)
@@ -606,7 +581,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
             if (active_trade is None and locked_order is None and
                     time.monotonic() - batch_started >= BATCH_SCAN_SECONDS):
-                log(f"Batch finished after {BATCH_SCAN_SECONDS}s; moving to next stock group")
+                log(f"Batch finished after {BATCH_SCAN_SECONDS}s; moving to next OTC batch")
                 return "next_batch"
             now = datetime.now(USER_TZ).timestamp()
             if active_trade:
@@ -757,7 +732,7 @@ def main():
         log(f"Unable to load eligible symbols: {exc}")
         sys.exit(0)
     if not eligible:
-        log(f"No open OTC stock symbols with payout >= {MIN_PAYOUT:.0f}%")
+        log(f"No open OTC stocks + Forex pairs with payout >= {MIN_PAYOUT:.0f}%")
         sys.exit(0)
     histories, ranked = download_all_histories(eligible)
     if not ranked:
@@ -783,7 +758,7 @@ def main():
                 if batch_start >= len(ranked):
                     batch_start = 0
                 current_bars.clear()
-                log(f"Next stock batch: {batch_start // active_limit + 1}")
+                log(f"Next OTC batch: {batch_start // active_limit + 1}")
                 continue
             if status == "rescan":
                 log("Refreshing pair ranking...")
