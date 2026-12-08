@@ -30,7 +30,7 @@ MIN_CANDLES = 122
 
 # Strategy settings
 TOTAL_STRATEGIES = 5
-MIN_STRATEGIES_PASS = 2       # At least 2 of 5 strategies must agree
+MIN_STRATEGIES_PASS = 3       # At least 2 of 5 strategies must agree
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
