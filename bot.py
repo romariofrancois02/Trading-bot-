@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — OTC M1 / EXPIRATION 60s
-# Estrateji: Auto Chart + Levels+ + POC 30 + POC 120
+# Estrateji: Auto Chart + Levels+ + POC 30 + POC 120 + EMA 9/21
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO OTC STOCKS + FOREX"
@@ -18,7 +18,6 @@ BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 TIMEFRAME = 60
 EXPIRATION = 60
-MIN_PAYOUT = 90.0
 MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 540
 MAX_STREAM_PAIRS = 5
@@ -28,8 +27,18 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
+# --- 1. PARAMÈT CONFIG ---
+MIN_PAYOUT = 85
+MIN_VOTES = 3           # Egzije 3/5 estrateji dakò
+ADX_MIN = 24.0
+CALL_RSI_MIN, CALL_RSI_MAX = 42.0, 62.5
+PUT_RSI_MIN, PUT_RSI_MAX = 38.5, 58.0
+
+EXOTIC_BLACKLIST = set()
+pair_cooldown = {}      # Pòz 60 minit apre 1 LOSS
+LOSS_COOLDOWN_SECONDS = 3600
+
 # Strategy settings
-MIN_STRATEGIES_PASS = 3       # At least 3 of 4 strategies must agree, with zero opposite votes
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -57,7 +66,6 @@ CRYPTO_CODES = {
     "BTC", "ETH", "LTC", "XRP", "BCH", "ADA", "DOGE", "SOL", "DOT", "BNB",
     "AVAX", "TRX", "XLM", "ETC", "LINK", "SHIB", "TON", "NEAR", "ATOM"
 }
-LOSS_COOLDOWN_SECONDS = 1800
 
 API_CONNECT_TIMEOUT = 4
 API_READ_TIMEOUT = 10
@@ -72,7 +80,6 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 _thread_local = threading.local()
 sent_candles = {}
-pair_cooldown = {}
 last_scan_time = time.time()
 
 
@@ -100,7 +107,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-4Strategy/1.0",
+            "User-Agent": "RomarioPro-5Strategy/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -121,6 +128,17 @@ def format_display_pair(symbol):
         return f"{clean[:3].upper()}/{clean[3:].upper()}{suffix}"
     return raw
 
+
+def is_pair_allowed(pair, payout):
+    if pair in EXOTIC_BLACKLIST or payout < MIN_PAYOUT:
+        return False
+    if pair in pair_cooldown and time.time() < pair_cooldown[pair]:
+        return False
+    return True
+
+
+def register_loss(pair):
+    pair_cooldown[pair] = time.time() + LOSS_COOLDOWN_SECONDS
 
 
 def is_allowed_asset(item):
@@ -152,10 +170,8 @@ def is_allowed_asset(item):
 
     base = symbol.upper().replace("_OTC", "").replace("-OTC", "")
     base = base.replace("/", "").replace("#", "").strip()
-    # Forex: accept any pair composed of two recognized currency codes.
     if len(base) == 6 and base[:3] in CURRENCY_CODES and base[3:] in CURRENCY_CODES:
         return True
-    # Stocks: fallback for ticker-style symbols when OTCharts omits class metadata.
     if base.isalpha() and 1 <= len(base) <= 6 and base not in CRYPTO_CODES:
         return True
     return False
@@ -167,17 +183,13 @@ def compute_entry_timestamp(bar_time):
 
 def can_send_signal(pair, entry_time, commit=False):
     now = time.time()
-    if now < pair_cooldown.get(pair, 0):
-        return False, "pair_in_30m_cooldown"
+    if pair in pair_cooldown and now < pair_cooldown[pair]:
+        return False, "pair_in_60m_cooldown"
     if sent_candles.get(pair) == entry_time:
         return False, "duplicate_candle_blocked"
     if commit:
         sent_candles[pair] = entry_time
     return True, "ok"
-
-
-def register_loss(pair):
-    pair_cooldown[pair] = time.time() + LOSS_COOLDOWN_SECONDS
 
 
 def api_get(path, params=None, stream=False):
@@ -271,7 +283,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-        f"📊 Estrateji dakò: {signal_data['passed_rules']}/4\n"
+        f"📊 Estrateji dakò: {signal_data['passed_rules']}/5\n"
         f"🧭 {vote_text}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
@@ -285,8 +297,107 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
         msg = f"✅ WIN (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)}"
     else:
         register_loss(pair)
-        msg = f"❌ LOSS (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)} | Pè a an poz 30 minit"
+        msg = f"❌ LOSS (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)} | Pè a an poz 60 minit"
     send_telegram_fn(msg)
+
+
+# =====================================================
+# KALKIL ENDKATÈ (EMA, RSI, ADX)
+# =====================================================
+def calc_ema_series(values, period):
+    if not values or period <= 0:
+        return []
+    k = 2.0 / (period + 1.0)
+    ema = [float(values[0])]
+    for v in values[1:]:
+        ema.append((float(v) - ema[-1]) * k + ema[-1])
+    return ema
+
+
+def calc_rsi_series(closes, period=14):
+    n = len(closes)
+    if n < period + 2:
+        return []
+    gains = [0.0] * n
+    losses = [0.0] * n
+    for i in range(1, n):
+        diff = float(closes[i]) - float(closes[i - 1])
+        gains[i] = max(diff, 0.0)
+        losses[i] = max(-diff, 0.0)
+
+    avg_gain = sum(gains[1:period + 1]) / period
+    avg_loss = sum(losses[1:period + 1]) / period
+    rsi_vals = [50.0] * n
+
+    def _to_rsi(g, l):
+        if l == 0.0 and g == 0.0:
+            return 50.0
+        if l == 0.0:
+            return 100.0
+        rs = g / l
+        return 100.0 - (100.0 / (1.0 + rs))
+
+    rsi_vals[period] = _to_rsi(avg_gain, avg_loss)
+    for i in range(period + 1, n):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        rsi_vals[i] = _to_rsi(avg_gain, avg_loss)
+    return rsi_vals
+
+
+def calc_adx(candles, period=14):
+    n = len(candles)
+    if n < period * 2 + 2:
+        return 0.0
+    trs, plus_dm, minus_dm = [], [], []
+    for i in range(1, n):
+        high, low = float(candles[i]["high"]), float(candles[i]["low"])
+        prev_high, prev_low = float(candles[i - 1]["high"]), float(candles[i - 1]["low"])
+        prev_close = float(candles[i - 1]["close"])
+
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        up_move = high - prev_high
+        down_move = prev_low - low
+
+        pdm = up_move if (up_move > down_move and up_move > 0) else 0.0
+        mdm = down_move if (down_move > up_move and down_move > 0) else 0.0
+
+        trs.append(tr)
+        plus_dm.append(pdm)
+        minus_dm.append(mdm)
+
+    if len(trs) < period:
+        return 0.0
+
+    sm_tr = sum(trs[:period])
+    sm_pdm = sum(plus_dm[:period])
+    sm_mdm = sum(minus_dm[:period])
+    dx_list = []
+
+    def _dx(tr_s, p_s, m_s):
+        if tr_s <= 0:
+            return 0.0
+        pdi = 100.0 * (p_s / tr_s)
+        mdi = 100.0 * (m_s / tr_s)
+        denom = pdi + mdi
+        if denom <= 0:
+            return 0.0
+        return 100.0 * abs(pdi - mdi) / denom
+
+    dx_list.append(_dx(sm_tr, sm_pdm, sm_mdm))
+    for i in range(period, len(trs)):
+        sm_tr = sm_tr - (sm_tr / period) + trs[i]
+        sm_pdm = sm_pdm - (sm_pdm / period) + plus_dm[i]
+        sm_mdm = sm_mdm - (sm_mdm / period) + minus_dm[i]
+        dx_list.append(_dx(sm_tr, sm_pdm, sm_mdm))
+
+    if len(dx_list) < period:
+        return round(sum(dx_list) / max(1, len(dx_list)), 2)
+
+    adx = sum(dx_list[:period]) / period
+    for d in dx_list[period:]:
+        adx = (adx * (period - 1) + d) / period
+    return round(adx, 2)
 
 
 # =====================================================
@@ -342,7 +453,6 @@ def levels_plus_signal(candles):
 
 # =====================================================
 # STRATEGIES 3 & 4 — POC 30 / POC 120
-# POC is approximate: candles API volume may be absent.
 # =====================================================
 def calculate_poc(candles, period):
     if len(candles) < period:
@@ -390,6 +500,77 @@ def poc120_signal(candles):
     return poc_signal(candles, POC120_PERIOD)
 
 
+# =====================================================
+# STRATEGY 5 — EMA 9 / 21 CROSS & ALIGNMENT
+# =====================================================
+def ema_9_21_signal(candles):
+    if len(candles) < 22:
+        return None
+    closes = [c["close"] for c in candles]
+    ema9 = calc_ema_series(closes, 9)
+    ema21 = calc_ema_series(closes, 21)
+    if ema9[-1] > ema21[-1] and (ema9[-2] <= ema21[-2] or candles[-1]["close"] > ema9[-1]):
+        return "CALL"
+    if ema9[-1] < ema21[-1] and (ema9[-2] >= ema21[-2] or candles[-1]["close"] < ema9[-1]):
+        return "PUT"
+    return None
+
+
+# --- 2. FONKSYON FINAL: 3/5 ESTRATEJI + GADYEN (🛡️) ---
+def check_romario_pro_signal(candles, votes_dict, rsi, prev_rsi, adx, ema20, ema50):
+    """
+    votes_dict dwe gen 5 kle:
+    {'AUTO_CHART': 'CALL'/'PUT'/None, 'LEVELS_PLUS': ..., 'POC_30': ..., 'POC_120': ..., 'EMA_9_21': ...}
+    """
+    if not candles:
+        return None, "no_candles"
+    price = candles[-1]["close"]
+    if not price or price <= 0:
+        return None, "invalid_price"
+
+    # A. Gadyen Anti-Konsolidasyon & Fòs Mache (ADX + EMA Gap)
+    ema_gap = abs(ema20 - ema50) / price
+    if adx < ADX_MIN or ema_gap < 0.0003:
+        return None, f"blocked_weak_or_flat (adx={adx:.1f})"
+
+    # B. Konte vòt pou CALL ak PUT pami 5 estrateji yo
+    call_votes = sum(1 for v in votes_dict.values() if v == "CALL")
+    put_votes = sum(1 for v in votes_dict.values() if v == "PUT")
+
+    direction = None
+    total_votes = 0
+
+    if call_votes >= MIN_VOTES and put_votes == 0:
+        direction = "CALL"
+        total_votes = call_votes
+    elif put_votes >= MIN_VOTES and call_votes == 0:
+        direction = "PUT"
+        total_votes = put_votes
+    else:
+        return None, f"votes_not_ready (CALL={call_votes}/5, PUT={put_votes}/5)"
+
+    # C. Egzije Pilye #1 (EMA_9_21) AK Pilye #2 (omwen 1 nivo: LEVELS_PLUS, POC_30, oswa POC_120)
+    if votes_dict.get("EMA_9_21") != direction:
+        return None, "missing_EMA_9_21_confirmation"
+
+    level_votes = [votes_dict.get("LEVELS_PLUS"), votes_dict.get("POC_30"), votes_dict.get("POC_120")]
+    if direction not in level_votes:
+        return None, "missing_level_or_poc_confirmation"
+
+    # D. Gadyen Final: EMA 20/50 + RSI + Direksyon RSI
+    if direction == "CALL":
+        if price > ema20 and price > ema50 and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX) and (rsi > prev_rsi):
+            return "CALL", f"VALID_CALL ({total_votes}/5 + Guardians)"
+        return None, "blocked_by_ema_or_rsi"
+
+    if direction == "PUT":
+        if price < ema20 and price < ema50 and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX) and (rsi < prev_rsi):
+            return "PUT", f"VALID_PUT ({total_votes}/5 + Guardians)"
+        return None, "blocked_by_ema_or_rsi"
+
+    return None, "no_setup"
+
+
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     """Kept same function name so the existing streaming code can call it."""
     if len(candles) < MIN_CANDLES:
@@ -398,32 +579,40 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
         if not allowed:
             return None, reason
+
     votes = {
         "AUTO_CHART": auto_chart_signal(candles),
         "LEVELS_PLUS": levels_plus_signal(candles),
         "POC_30": poc30_signal(candles),
-        "POC_120": poc120_signal(candles)
+        "POC_120": poc120_signal(candles),
+        "EMA_9_21": ema_9_21_signal(candles),
     }
-    call_votes = sum(v == "CALL" for v in votes.values())
-    put_votes = sum(v == "PUT" for v in votes.values())
-    # Require at least two votes in one direction and NO opposing votes.
-    # Example: 3 CALL + 0 PUT qualifies; 3 CALL + 1 PUT does not.
-    if call_votes >= MIN_STRATEGIES_PASS and put_votes == 0:
-        direction, passed = "CALL", call_votes
-    elif put_votes >= MIN_STRATEGIES_PASS and call_votes == 0:
-        direction, passed = "PUT", put_votes
-    else:
-        return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
+
+    closes = [c["close"] for c in candles]
+    ema20 = calc_ema_series(closes, 20)[-1]
+    ema50 = calc_ema_series(closes, 50)[-1]
+    rsi_series = calc_rsi_series(closes, 14)
+    rsi = rsi_series[-1]
+    prev_rsi = rsi_series[-2]
+    adx = calc_adx(candles, 14)
+
+    direction, diag = check_romario_pro_signal(
+        candles, votes, rsi, prev_rsi, adx, ema20, ema50
+    )
+    if not direction:
+        return None, f"{diag} | {votes}"
+
+    passed = sum(1 for v in votes.values() if v == direction)
     last = candles[-1]
     return {
         "direction": direction,
-        "win_prob": int(passed / 4 * 100),  # agreement score, NOT win probability
+        "win_prob": int(passed / 5 * 100),  # agreement score, NOT win probability
         "passed_rules": passed,
-        "total_rules": 4,
+        "total_rules": 5,
         "ref_quote": last["close"],
         "candle_time": last["time"],
         "votes": votes
-    }, f"VALID_{direction} | votes={passed}/4 | {votes}"
+    }, f"VALID_{direction} | votes={passed}/5 | {votes}"
 
 
 def score_setup_quality(candles):
@@ -432,9 +621,14 @@ def score_setup_quality(candles):
     signal, _ = evaluate_candles_pullback(candles)
     if signal:
         return 100.0
-    # Ranking only; not a win-rate estimate.
-    votes = [auto_chart_signal(candles), levels_plus_signal(candles), poc30_signal(candles), poc120_signal(candles)]
-    return round(20.0 + 20.0 * sum(v is not None for v in votes), 2)
+    votes = [
+        auto_chart_signal(candles),
+        levels_plus_signal(candles),
+        poc30_signal(candles),
+        poc120_signal(candles),
+        ema_9_21_signal(candles),
+    ]
+    return round(20.0 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
@@ -453,7 +647,7 @@ def get_eligible_symbols():
             payout = float(item.get("payout", 0.0))
         except (TypeError, ValueError):
             continue
-        if payout < MIN_PAYOUT:
+        if not is_pair_allowed(symbol, payout):
             continue
         seen.add(symbol)
         eligible.append({"symbol": symbol, "payout": payout})
@@ -485,11 +679,13 @@ def get_candles(symbol):
 def download_all_histories(eligible):
     histories, ranked = {}, []
     log(f"Scanning {len(eligible)} OTC stocks + Forex pairs with payout >= {MIN_PAYOUT:.0f}%")
+
     def fetch(item):
         candles = get_candles(item["symbol"])
         enriched = dict(item)
         enriched["setup_score"] = score_setup_quality(candles) if candles else 0.0
         return enriched, candles
+
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {pool.submit(fetch, item): item for item in eligible}
         for future in as_completed(futures):
@@ -508,6 +704,8 @@ def refresh_ranked_pairs(eligible, histories):
     ranked = []
     for item in eligible:
         sym = item["symbol"]
+        if not is_pair_allowed(sym, item["payout"]):
+            continue
         try:
             candles = get_candles(sym)
             if candles:
@@ -556,6 +754,9 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     def emit_final_signal(sym, bar_time, quote, sec_left, signal_data):
         nonlocal signals_sent, active_trade, locked_order
         payout = payout_map.get(sym, MIN_PAYOUT)
+        if not is_pair_allowed(sym, payout):
+            log(f"{sym}: blocked by pair filter/cooldown")
+            return False
         entry_ts = compute_entry_timestamp(bar_time)
         allowed, reason = can_send_signal(sym, entry_ts, commit=False)
         if not allowed:
@@ -573,7 +774,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             "entry_price": None, "last_price": quote
         }
         locked_order = None
-        log(f"{sym}: FINAL {signal_data['direction']} {signal_data['passed_rules']}/4; next candle {entry_str}")
+        log(f"{sym}: FINAL {signal_data['direction']} {signal_data['passed_rules']}/5; next candle {entry_str}")
         return True
 
     log("Stream monitoring: " + ", ".join(symbols))
@@ -657,7 +858,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 histories.setdefault(symbol, []).append(closed_bar)
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
                 if locked_order and locked_order["symbol"] == symbol and locked_order["bar_time"] == closed_bar["time"]:
-                    # Re-check the completed candle, using it as the latest candle.
                     signal, diag = evaluate_candles_pullback(histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]))
                     if signal:
                         if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
@@ -721,7 +921,7 @@ def fetch_eligible_with_retry(deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | 4 strategies | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | expiry 60s | 5 strategies | min payout {MIN_PAYOUT:.0f}%")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
         sys.exit(1)
