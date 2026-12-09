@@ -1,3 +1,4 @@
+
 import os
 import sys
 import json
@@ -74,8 +75,9 @@ sent_candles = {}
 pair_cooldown = {}
 last_scan_time = time.time()
 
-# PREPARE: 1 sèl fwa pou chak (pè, next_candle_time) nan fennèt 6s–20s
-prepare_sent = {}
+# PREPARE: yon sèl fwa pou chak pè / chak bouji.
+# Si Telegram pa voye mesaj la, li ka eseye ankò.
+prepare_sent_candles = set()
 
 
 class StreamRateLimitError(Exception):
@@ -162,28 +164,6 @@ def should_rescan_pairs(has_recent_signal=False):
         return True
 
     return False
-
-
-def can_send_prepare(pair, next_candle_time, direction, sec_left, commit=False):
-    now = time.time()
-
-    if pair in pair_cooldown and now < pair_cooldown[pair]:
-        return False
-
-    if sent_candles.get(pair) == next_candle_time:
-        return False
-
-    if not (PRE_ALERT_MIN <= sec_left <= PRE_ALERT_MAX):
-        return False
-
-    key = (pair, next_candle_time)
-    if key in prepare_sent:
-        return False
-
-    if commit:
-        prepare_sent[key] = direction
-
-    return True
 
 
 def can_send_signal(pair, next_candle_time, commit=False):
@@ -1320,6 +1300,22 @@ def run_live_stream(
             )
             return False
 
+        if (
+            candidate_alert is None
+            or candidate_alert.get("symbol") != sym
+            or not candidate_alert.get("pre_sent")
+        ):
+            send_pre_signal_pair_alert(
+                sym,
+                payout,
+                entry_time_str,
+                max(1, int(round(sec_left))),
+                signal_data["direction"],
+                signal_data["rsi"]
+            )
+
+            time.sleep(0.25)
+
         msg = format_signal_message(
             sym,
             payout,
@@ -1531,11 +1527,6 @@ def run_live_stream(
 
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
-                prepare_sent.pop(
-                    (symbol, current["time"] + TIMEFRAME),
-                    None
-                )
-
                 if (
                     candidate_alert is not None
                     and candidate_alert["symbol"] == symbol
@@ -1596,45 +1587,44 @@ def run_live_stream(
             ) - feed_time
 
             # =================================================
-            # PREPARE — 1 SÈL FWA (MIN 6s / MAX 20s)
+            # PREPARE — YON SÈL FWA POU CHAK PÈ / CHAK BOUJI
             # =================================================
+            prepare_key = (symbol, current["time"])
+
             if (
                 PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX
-                and now - last_eval_by_sym.get(symbol, 0.0) >= 2.0
+                and prepare_key not in prepare_sent_candles
             ):
-                last_eval_by_sym[symbol] = now
+                if now - last_eval_by_sym.get(symbol, 0.0) >= 2.0:
+                    last_eval_by_sym[symbol] = now
 
-                window = build_live_window(
-                    symbol,
-                    histories,
-                    current
-                )
-
-                if len(window) >= MIN_CANDLES:
-                    entry_ts = compute_utc5_entry_timestamp(
-                        current["time"]
+                    window = build_live_window(
+                        symbol,
+                        histories,
+                        current
                     )
 
-                    signal_data, diag = evaluate_candles(
-                        window,
-                        symbol=symbol,
-                        next_candle_time=entry_ts
-                    )
+                    if len(window) >= MIN_CANDLES:
+                        entry_ts = compute_utc5_entry_timestamp(
+                            current["time"]
+                        )
 
-                    if signal_data:
-                        sec_left_int = int(seconds_left_in_bar)
+                        signal_data, diag = evaluate_candles(
+                            window,
+                            symbol=symbol,
+                            next_candle_time=entry_ts
+                        )
 
-                        if can_send_prepare(
-                            symbol,
-                            entry_ts,
-                            signal_data["direction"],
-                            sec_left_int,
-                            commit=False
-                        ):
+                        if signal_data:
                             entry_time_str = datetime.fromtimestamp(
                                 entry_ts,
                                 tz=USER_TZ
                             ).strftime("%I:%M:%S %p")
+
+                            sec_left = max(
+                                1,
+                                int(round(seconds_left_in_bar))
+                            )
 
                             payout = payout_map.get(
                                 symbol,
@@ -1645,27 +1635,23 @@ def run_live_stream(
                                 symbol,
                                 payout,
                                 entry_time_str,
-                                sec_left_int,
+                                sec_left,
                                 signal_data["direction"],
                                 signal_data["rsi"]
                             )
 
+                            # KOREKSYON:
+                            # Make PREPARE one-time only after successful delivery.
                             if pre_ok:
-                                can_send_prepare(
-                                    symbol,
-                                    entry_ts,
-                                    signal_data["direction"],
-                                    sec_left_int,
-                                    commit=True
-                                )
+                                prepare_sent_candles.add(prepare_key)
 
-                                candidate_alert = {
-                                    "symbol": symbol,
-                                    "bar_time": current["time"],
-                                    "direction": signal_data["direction"],
-                                    "ts": now,
-                                    "pre_sent": True
-                                }
+                            candidate_alert = {
+                                "symbol": symbol,
+                                "bar_time": current["time"],
+                                "direction": signal_data["direction"],
+                                "ts": now,
+                                "pre_sent": pre_ok
+                            }
 
                             log(
                                 f"{symbol}: PREPARE "
