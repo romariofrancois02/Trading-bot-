@@ -21,10 +21,10 @@ EXPIRATION = 60                 # Ekspirasyon 60 segonn (1 minit)
 MIN_PAYOUT = 85.0               # Minimòm 85% payout sou OTC
 PRE_ALERT_MAX = 20.0            # Voye PREPARE nan dènye 6s–20s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 1.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
+CONFIRM_WINDOW_MAX = 3.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1         # Kanpe otomatikman aprè 1 sèl siyal
-MAX_WAIT_SECONDS = 540          # Chèche yon opòtinite nan 6 minit max
+MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
 MAX_STREAM_PAIRS = 5            # Siveye jiska 5 pè sou /v1/stream
 
 # Paramèt endikatè & estrateji 7W-3L + 4 Strategies (M1 60s, UTC-5)
@@ -41,7 +41,7 @@ PUT_RSI_MIN = 38.5
 PUT_RSI_MAX = 58.0
 
 ADX_MIN = 23.5                  # Fòs tandans minimòm
-MIN_CONFIDENCE = 85             # Egzije >= 90% konfyans
+MIN_CONFIDENCE = 90             # Egzije >= 90% konfyans
 ADX_FALL_TOLERANCE = 1.5        # Tolerans 1.5 pwen pandan pullback la
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN = 0.08                # 8% marge pou Support & Resistance
@@ -104,7 +104,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPullbackStrict/12.0",
+            "User-Agent": "RomarioProPullbackStrict/13.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -576,9 +576,10 @@ def evaluate_final_signal(window, votes_4, rsi, prev_rsi, adx, prev_adx, ema20, 
         f"ADX={adx:.1f} V4=({call_4}C/{put_4}P) SUP={support_zone:.6f} RES={resistance_zone:.6f}"
     )
 
+    # --- POU CALL: 7W3L_PULLBACK dwe gen omwen 1 konfimasyon nan 4 estrateji yo (call_4 >= 1) ---
     if price > ema20 and price > ema50 and price < resistance_zone and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
-        if put_4 == 0 and (pullback_call or (call_4 >= 2 and rsi > prev_rsi)):
-            reason = "7W3L_PULLBACK" if pullback_call else f"4STRAT_{call_4}/4"
+        if put_4 == 0 and ((pullback_call and call_4 >= 1) or (call_4 >= 2 and rsi > prev_rsi)):
+            reason = f"7W3L+4STRAT_{call_4}/4" if pullback_call else f"4STRAT_{call_4}/4"
             conf_pct = calc_confidence_pct(adx, rsi, "CALL", votes_count=call_4, is_pullback=pullback_call)
             if conf_pct < MIN_CONFIDENCE:
                 return None, f"{diag} low_confidence ({conf_pct}%)"
@@ -600,9 +601,10 @@ def evaluate_final_signal(window, votes_4, rsi, prev_rsi, adx, prev_adx, ema20, 
                 "candle_time": c_minus_1["time"]
             }, f"{diag} CALL_OK ({reason}, conf={conf_pct}%)"
 
+    # --- POU PUT: 7W3L_PULLBACK dwe gen omwen 1 konfimasyon nan 4 estrateji yo (put_4 >= 1) ---
     if price < ema20 and price < ema50 and price > support_zone and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
-        if call_4 == 0 and (pullback_put or (put_4 >= 2 and rsi < prev_rsi)):
-            reason = "7W3L_PULLBACK" if pullback_put else f"4STRAT_{put_4}/4"
+        if call_4 == 0 and ((pullback_put and put_4 >= 1) or (put_4 >= 2 and rsi < prev_rsi)):
+            reason = f"7W3L+4STRAT_{put_4}/4" if pullback_put else f"4STRAT_{put_4}/4"
             conf_pct = calc_confidence_pct(adx, rsi, "PUT", votes_count=put_4, is_pullback=pullback_put)
             if conf_pct < MIN_CONFIDENCE:
                 return None, f"{diag} low_confidence ({conf_pct}%)"
