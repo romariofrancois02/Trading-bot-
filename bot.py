@@ -1,3 +1,4 @@
+
 import os
 import sys
 import json
@@ -74,9 +75,8 @@ sent_candles = {}
 pair_cooldown = {}
 last_scan_time = time.time()
 
-# Sèl koreksyon PREPARE:
-# Anpeche menm pè a voye PREPARE plizyè fwa
-# pandan menm bouji M1 lan.
+# PREPARE: yon sèl fwa pou chak pè / chak bouji.
+# Si Telegram pa voye mesaj la, li ka eseye ankò.
 prepare_sent_candles = set()
 
 
@@ -1640,8 +1640,10 @@ def run_live_stream(
                                 signal_data["rsi"]
                             )
 
-                            # Make PREPARE one-time for this candle.
-                            prepare_sent_candles.add(prepare_key)
+                            # KOREKSYON:
+                            # Make PREPARE one-time only after successful delivery.
+                            if pre_ok:
+                                prepare_sent_candles.add(prepare_key)
 
                             candidate_alert = {
                                 "symbol": symbol,
