@@ -74,8 +74,8 @@ sent_candles = {}
 pair_cooldown = {}
 last_scan_time = time.time()
 
-# PREPARE: yon sèl fwa pou chak pè / chak bouji.
-prepare_sent_candles = set()
+# PREPARE: yon sèl fwa pou chak bouji (bar_time) tout pè konbine.
+prepare_sent_bars = set()
 
 
 class StreamRateLimitError(Exception):
@@ -320,11 +320,12 @@ def send_pre_signal_pair_alert(
     rsi_val
 ):
     display_pair = format_display_pair(symbol)
+    clamped_sec = max(10, min(20, int(round(sec_left))))
 
     msg = (
         f"⚡ PREPARE ({direction} | RSI: {rsi_val:.1f}): "
         f"{display_pair} ({payout:.0f}%)\n"
-        f"⏳ Siyal final nan ~{sec_left}s "
+        f"⏳ Siyal final nan ~{clamped_sec}s "
         f"({entry_time_str} UTC-5)"
     )
 
@@ -1254,30 +1255,46 @@ def run_live_stream(
     connected_symbols = set()
     last_prices = {}
     signals_sent = 0
-    prepared_by_key = {}
-    last_eval_by_sym = {}
+    # Yon sèl PREPARE pa bouji (chwa pi bon pè a an sekrè)
+    active_prepare = None
+    last_secret_scan_by_bar = {}
     active_trade = None
     event_name = ""
 
-    def send_prepare_checklist_for_candle(bar_time, selected_symbol, selected_dir):
-        matching_preps = [
-            info for (sym, b_time), info in prepared_by_key.items()
-            if b_time == bar_time and info.get("pre_sent")
-        ]
+    def pick_best_secret_candidate(bar_time):
+        candidates = []
 
-        if not matching_preps:
-            return
+        for sym in symbols:
+            cur = current_bars.get(sym)
+            if cur is None or cur["time"] != bar_time:
+                continue
 
-        lines = []
+            window = build_live_window(sym, histories, cur)
+            if len(window) < MIN_CANDLES:
+                continue
 
-        for info in matching_preps:
-            disp = format_display_pair(info["symbol"])
-            if info["symbol"] == selected_symbol and info["direction"] == selected_dir:
-                lines.append(f"✅ {disp} ({info['direction']})")
-            else:
-                lines.append(f"▫️ {disp} ({info['direction']})")
+            entry_ts = compute_utc5_entry_timestamp(bar_time)
+            sig, diag = evaluate_candles(
+                window,
+                symbol=sym,
+                next_candle_time=entry_ts
+            )
 
-        send_telegram_fn("\n".join(lines))
+            if sig:
+                payout = payout_map.get(sym, MIN_PAYOUT)
+                rank_key = (
+                    sig["win_prob"],
+                    sig["passed_rules"],
+                    sig["adx"],
+                    payout
+                )
+                candidates.append((rank_key, sym, cur, sig, diag))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0]
 
     def emit_final_signal(
         sym,
@@ -1289,6 +1306,7 @@ def run_live_stream(
     ):
         nonlocal signals_sent
         nonlocal active_trade
+        nonlocal active_prepare
 
         payout = payout_map.get(sym, MIN_PAYOUT)
 
@@ -1318,16 +1336,21 @@ def run_live_stream(
             )
             return False
 
-        if prep_info is None or not prep_info.get("pre_sent"):
-            send_pre_signal_pair_alert(
+        if (
+            (prep_info is None or not prep_info.get("pre_sent"))
+            and bar_time not in prepare_sent_bars
+        ):
+            prepare_sent_bars.add(bar_time)
+            pre_ok = send_pre_signal_pair_alert(
                 sym,
                 payout,
                 entry_time_str,
-                max(1, int(round(sec_left))),
+                max(10, min(20, int(round(sec_left)))),
                 signal_data["direction"],
                 signal_data["rsi"]
             )
-
+            if not pre_ok:
+                prepare_sent_bars.discard(bar_time)
             time.sleep(0.25)
 
         msg = format_signal_message(
@@ -1339,11 +1362,8 @@ def run_live_stream(
         )
 
         if send_telegram_fn(msg):
-            send_prepare_checklist_for_candle(
-                bar_time,
-                sym,
-                signal_data["direction"]
-            )
+            disp = format_display_pair(sym)
+            send_telegram_fn(f"✅ {disp} ({signal_data['direction']})")
 
             should_rescan_pairs(has_recent_signal=True)
 
@@ -1359,12 +1379,8 @@ def run_live_stream(
                 "last_price": quote_price
             }
 
-            keys_to_clear = [
-                k for k in prepared_by_key
-                if k[1] == bar_time
-            ]
-            for k in keys_to_clear:
-                prepared_by_key.pop(k, None)
+            if active_prepare is not None and active_prepare["bar_time"] == bar_time:
+                active_prepare = None
 
             log(
                 f"{sym}: SENT {signal_data['direction']} "
@@ -1546,12 +1562,11 @@ def run_live_stream(
 
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
-                closed_key = (symbol, clean_bar["time"])
-                prep_info = prepared_by_key.get(closed_key)
-
                 if (
-                    prep_info is not None
-                    and not prep_info.get("final_sent")
+                    active_prepare is not None
+                    and active_prepare["symbol"] == symbol
+                    and active_prepare["bar_time"] == clean_bar["time"]
+                    and not active_prepare.get("final_sent")
                     and signals_sent < MAX_SIGNALS_PER_RUN
                 ):
                     closed_window = histories[symbol][-CANDLE_LIMIT:]
@@ -1571,13 +1586,16 @@ def run_live_stream(
                             symbol,
                             clean_bar["time"],
                             clean_bar["close"],
-                            1,
+                            10,
                             sig_closed,
-                            prep_info=prep_info
+                            prep_info=active_prepare
                         ):
                             active_trade["entry_price"] = price
 
-                    elif prep_info.get("pre_sent") and not prep_info.get("cancelled_sent"):
+                    elif (
+                        active_prepare.get("pre_sent")
+                        and not active_prepare.get("cancelled_sent")
+                    ):
                         log(
                             f"{symbol}: Not confirmed at close "
                             f"({diag_closed})."
@@ -1585,10 +1603,10 @@ def run_live_stream(
 
                         send_cancelled_pair_alert(
                             symbol,
-                            prep_info["direction"]
+                            active_prepare["direction"]
                         )
 
-                prepared_by_key.pop(closed_key, None)
+                    active_prepare = None
 
                 current_bars[symbol] = {
                     "time": bucket,
@@ -1605,88 +1623,86 @@ def run_live_stream(
                 current["low"] = min(current["low"], price)
                 current["close"] = price
 
-            seconds_left_in_bar = (
-                current["time"] + TIMEFRAME
-            ) - feed_time
+            bar_time = current["time"]
+            seconds_left_in_bar = (bar_time + TIMEFRAME) - feed_time
 
-            prepare_key = (symbol, current["time"])
-
+            # =================================================
+            # 1. ANALIZ AN SEKRÈ -> 1 SÈL PREPARE (10s - 20s)
+            # =================================================
             if (
                 PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX
-                and prepare_key not in prepare_sent_candles
+                and bar_time not in prepare_sent_bars
+                and active_prepare is None
+                and signals_sent < MAX_SIGNALS_PER_RUN
             ):
-                if now - last_eval_by_sym.get(symbol, 0.0) >= 2.0:
-                    last_eval_by_sym[symbol] = now
+                if now - last_secret_scan_by_bar.get(bar_time, 0.0) >= 1.5:
+                    last_secret_scan_by_bar[bar_time] = now
 
-                    window = build_live_window(
-                        symbol,
-                        histories,
-                        current
-                    )
+                    best = pick_best_secret_candidate(bar_time)
 
-                    if len(window) >= MIN_CANDLES:
-                        entry_ts = compute_utc5_entry_timestamp(
-                            current["time"]
+                    if best is not None:
+                        _, best_sym, best_bar, best_sig, diag = best
+
+                        prepare_sent_bars.add(bar_time)
+
+                        entry_ts = compute_utc5_entry_timestamp(bar_time)
+                        entry_time_str = datetime.fromtimestamp(
+                            entry_ts,
+                            tz=USER_TZ
+                        ).strftime("%I:%M:%S %p")
+
+                        sec_left = max(
+                            10,
+                            min(20, int(round(seconds_left_in_bar)))
                         )
 
-                        signal_data, diag = evaluate_candles(
-                            window,
-                            symbol=symbol,
-                            next_candle_time=entry_ts
+                        payout = payout_map.get(best_sym, MIN_PAYOUT)
+
+                        pre_ok = send_pre_signal_pair_alert(
+                            best_sym,
+                            payout,
+                            entry_time_str,
+                            sec_left,
+                            best_sig["direction"],
+                            best_sig["rsi"]
                         )
 
-                        if signal_data:
-                            prepare_sent_candles.add(prepare_key)
-
-                            entry_time_str = datetime.fromtimestamp(
-                                entry_ts,
-                                tz=USER_TZ
-                            ).strftime("%I:%M:%S %p")
-
-                            sec_left = max(
-                                10,
-                                min(20, int(round(seconds_left_in_bar)))
-                            )
-
-                            payout = payout_map.get(
-                                symbol,
-                                MIN_PAYOUT
-                            )
-
-                            pre_ok = send_pre_signal_pair_alert(
-                                symbol,
-                                payout,
-                                entry_time_str,
-                                sec_left,
-                                signal_data["direction"],
-                                signal_data["rsi"]
-                            )
-
-                            if not pre_ok:
-                                prepare_sent_candles.discard(prepare_key)
-
-                            prepared_by_key[prepare_key] = {
-                                "symbol": symbol,
-                                "bar_time": current["time"],
-                                "direction": signal_data["direction"],
+                        if pre_ok:
+                            active_prepare = {
+                                "symbol": best_sym,
+                                "bar_time": bar_time,
+                                "direction": best_sig["direction"],
                                 "ts": now,
-                                "pre_sent": pre_ok,
+                                "pre_sent": True,
                                 "final_sent": False,
                                 "cancelled_sent": False
                             }
 
                             log(
-                                f"{symbol}: PREPARE "
-                                f"{signal_data['direction']} "
-                                f"({signal_data['win_prob']}%) -> {diag}"
+                                f"{best_sym}: PREPARE (BEST OF {len(symbols)}) "
+                                f"{best_sig['direction']} "
+                                f"({best_sig['win_prob']}%) -> {diag}"
                             )
+                        else:
+                            prepare_sent_bars.discard(bar_time)
 
+            # =================================================
+            # 2. DÈNYE SEGONN (0s - 3s): KONFIME OSWA ANILE
+            # =================================================
             if (
                 CONFIRM_WINDOW_MIN <= seconds_left_in_bar
                 <= CONFIRM_WINDOW_MAX
                 and not current.get("final_verified")
                 and signals_sent < MAX_SIGNALS_PER_RUN
             ):
+                # Si te gen yon PREPARE sou bouji sa a, sèlman pè sa a ka konfime oswa anile
+                if (
+                    active_prepare is not None
+                    and active_prepare["bar_time"] == bar_time
+                    and active_prepare["symbol"] != symbol
+                ):
+                    continue
+
                 window = build_live_window(
                     symbol,
                     histories,
@@ -1694,9 +1710,7 @@ def run_live_stream(
                 )
 
                 if len(window) >= MIN_CANDLES:
-                    entry_ts = compute_utc5_entry_timestamp(
-                        current["time"]
-                    )
+                    entry_ts = compute_utc5_entry_timestamp(bar_time)
 
                     signal_data, diag = evaluate_candles(
                         window,
@@ -1704,37 +1718,50 @@ def run_live_stream(
                         next_candle_time=entry_ts
                     )
 
-                    prep_info = prepared_by_key.get(prepare_key)
+                    prep_match = (
+                        active_prepare
+                        if (
+                            active_prepare is not None
+                            and active_prepare["bar_time"] == bar_time
+                            and active_prepare["symbol"] == symbol
+                        )
+                        else None
+                    )
 
-                    if signal_data:
+                    if signal_data and (
+                        prep_match is None
+                        or signal_data["direction"] == prep_match["direction"]
+                    ):
                         current["final_verified"] = True
 
                         if emit_final_signal(
                             symbol,
-                            current["time"],
+                            bar_time,
                             price,
                             seconds_left_in_bar,
                             signal_data,
-                            prep_info=prep_info
+                            prep_info=prep_match
                         ):
-                            if prep_info is not None:
-                                prep_info["final_sent"] = True
+                            if prep_match is not None:
+                                prep_match["final_sent"] = True
 
                     elif seconds_left_in_bar <= 1.0:
                         current["final_verified"] = True
 
                         if (
-                            prep_info is not None
-                            and prep_info.get("pre_sent")
-                            and not prep_info.get("final_sent")
-                            and not prep_info.get("cancelled_sent")
+                            prep_match is not None
+                            and prep_match.get("pre_sent")
+                            and not prep_match.get("final_sent")
+                            and not prep_match.get("cancelled_sent")
                         ):
-                            prep_info["cancelled_sent"] = True
+                            prep_match["cancelled_sent"] = True
 
                             send_cancelled_pair_alert(
                                 symbol,
-                                prep_info["direction"]
+                                prep_match["direction"]
                             )
+
+                            active_prepare = None
 
     finally:
         response.close()
