@@ -1254,11 +1254,30 @@ def run_live_stream(
     connected_symbols = set()
     last_prices = {}
     signals_sent = 0
-    # Kenbe PREPARE yo pa bouji/pè pou konfimasyon nan dènye segonn oswa anile
     prepared_by_key = {}
     last_eval_by_sym = {}
     active_trade = None
     event_name = ""
+
+    def send_prepare_checklist_for_candle(bar_time, selected_symbol, selected_dir):
+        matching_preps = [
+            info for (sym, b_time), info in prepared_by_key.items()
+            if b_time == bar_time and info.get("pre_sent")
+        ]
+
+        if not matching_preps:
+            return
+
+        lines = []
+
+        for info in matching_preps:
+            disp = format_display_pair(info["symbol"])
+            if info["symbol"] == selected_symbol and info["direction"] == selected_dir:
+                lines.append(f"✅ {disp} ({info['direction']})")
+            else:
+                lines.append(f"▫️ {disp} ({info['direction']})")
+
+        send_telegram_fn("\n".join(lines))
 
     def emit_final_signal(
         sym,
@@ -1320,6 +1339,12 @@ def run_live_stream(
         )
 
         if send_telegram_fn(msg):
+            send_prepare_checklist_for_candle(
+                bar_time,
+                sym,
+                signal_data["direction"]
+            )
+
             should_rescan_pairs(has_recent_signal=True)
 
             signals_sent += 1
@@ -1334,7 +1359,12 @@ def run_live_stream(
                 "last_price": quote_price
             }
 
-            prepared_by_key.pop((sym, bar_time), None)
+            keys_to_clear = [
+                k for k in prepared_by_key
+                if k[1] == bar_time
+            ]
+            for k in keys_to_clear:
+                prepared_by_key.pop(k, None)
 
             log(
                 f"{sym}: SENT {signal_data['direction']} "
@@ -1517,7 +1547,7 @@ def run_live_stream(
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
                 closed_key = (symbol, clean_bar["time"])
-                prep_info = prepared_by_key.pop(closed_key, None)
+                prep_info = prepared_by_key.get(closed_key)
 
                 if (
                     prep_info is not None
@@ -1558,6 +1588,8 @@ def run_live_stream(
                             prep_info["direction"]
                         )
 
+                prepared_by_key.pop(closed_key, None)
+
                 current_bars[symbol] = {
                     "time": bucket,
                     "open": price,
@@ -1577,9 +1609,6 @@ def run_live_stream(
                 current["time"] + TIMEFRAME
             ) - feed_time
 
-            # =================================================
-            # PREPARE — YON SÈL FWA POU CHAK PÈ / CHAK BOUJI (10s - 20s)
-            # =================================================
             prepare_key = (symbol, current["time"])
 
             if (
@@ -1607,7 +1636,6 @@ def run_live_stream(
                         )
 
                         if signal_data:
-                            # Make PREPARE strictly once per pair per candle
                             prepare_sent_candles.add(prepare_key)
 
                             entry_time_str = datetime.fromtimestamp(
@@ -1653,9 +1681,6 @@ def run_live_stream(
                                 f"({signal_data['win_prob']}%) -> {diag}"
                             )
 
-            # =================================================
-            # FINAL CONFIRMATION — DÈNYE SEGONN YO (0s - 3s)
-            # =================================================
             if (
                 CONFIRM_WINDOW_MIN <= seconds_left_in_bar
                 <= CONFIRM_WINDOW_MAX
