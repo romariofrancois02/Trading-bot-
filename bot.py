@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# 1. PARAMÈT CONFIG (FIJE POU BON) - ROMARIO PRO
+# 1. PARAMÈT FINAL (FIJE POU BON) - ROMARIO PRO
 # =====================================================
 VERSION = "ROMARIO PRO"
 
@@ -18,10 +18,10 @@ BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 TIMEFRAME = 60                  # Graf 1 minit (M1)
 EXPIRATION = 60                 # Ekspirasyon 60 segonn (1 minit)
-MIN_PAYOUT = 89.0               # Minimòm 85% payout sou OTC
+MIN_PAYOUT = 85.0               # Minimòm 85% payout sou OTC
 PRE_ALERT_MAX = 20.0            # Voye PREPARE nan dènye 6s–20s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 1.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
+CONFIRM_WINDOW_MAX = 3.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1         # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
@@ -35,13 +35,14 @@ ADX_PERIOD = 14
 EMA_GAP_MIN = 0.0003            # Anti-konsolidasyon ant EMA 20 ak EMA 50
 
 CALL_RSI_MIN = 42.0
-CALL_RSI_MAX = 64.5
+CALL_RSI_MAX = 62.5
 
 PUT_RSI_MIN = 38.5
 PUT_RSI_MAX = 58.0
 
 ADX_MIN = 23.5                  # Fòs tandans minimòm
-MIN_CONFIDENCE = 80             # Egzije >= 90% konfyans
+ADX_MAX = 40.0                  # Bloke tandans fatige (> 40.0)
+MIN_CONFIDENCE = 90             # Egzije >= 90% konfyans
 ADX_FALL_TOLERANCE = 1.5        # Tolerans 1.5 pwen pandan pullback la
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN = 0.08                # 8% marge pou Support & Resistance
@@ -104,7 +105,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioProPullbackStrict/13.0",
+            "User-Agent": "RomarioProPullbackStrict/14.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -449,7 +450,7 @@ def calc_confidence_pct(adx, rsi, direction, votes_count=0, is_pullback=False):
 
 
 # =====================================================
-# 4. VÒT 4 ESTRATEJI + MOTEUR FINAL 7W-3L / 2-OF-4
+# 4. VÒT 4 ESTRATEJI + MOTEUR FINAL SAN ERÈ
 # =====================================================
 def compute_four_strategy_votes(window, rsi, prev_rsi, adx, ema20, ema50):
     c_last = window[-1]
@@ -482,7 +483,7 @@ def compute_four_strategy_votes(window, rsi, prev_rsi, adx, ema20, ema50):
 
     poc_120 = None
     win_120 = window[-121:-1] if len(window) >= 121 else window[:-1]
-    if win_120 and adx >= ADX_MIN:
+    if win_120 and ADX_MIN <= adx <= ADX_MAX:
         mid_120 = (max(c["high"] for c in win_120) + min(c["low"] for c in win_120)) / 2.0
         if price > mid_120 and price > ema50:
             poc_120 = "CALL"
@@ -514,13 +515,15 @@ def evaluate_final_signal(window, votes_4, rsi, prev_rsi, adx, prev_adx, ema20, 
     if price <= 1e-12:
         return None, "invalid_price"
 
+    # 1. Gadyen Sweet Spot ADX (23.5 a 40.0) + Anti-Konsolidasyon
     ema_gap = abs(ema20 - ema50) / price
-    if adx < ADX_MIN or ema_gap < EMA_GAP_MIN or (adx < prev_adx_ref - ADX_FALL_TOLERANCE):
-        return None, f"weak_or_flat_market (adx={adx:.1f}, ema_gap={ema_gap:.6f})"
+    if adx < ADX_MIN or adx > ADX_MAX or ema_gap < EMA_GAP_MIN or (adx < prev_adx_ref - ADX_FALL_TOLERANCE):
+        return None, f"adx_out_of_sweet_spot_or_flat (adx={adx:.1f}, ema_gap={ema_gap:.6f})"
 
     if len(window) < max(SR_LOOKBACK + 2, 5):
         return None, "not_enough_sr_candles"
 
+    # 2. Support & Resistance (8%)
     recent_20 = window[-(SR_LOOKBACK + 1):-1]
     highest_20 = max(c["high"] for c in recent_20)
     lowest_20 = min(c["low"] for c in recent_20)
@@ -531,9 +534,11 @@ def evaluate_final_signal(window, votes_4, rsi, prev_rsi, adx, prev_adx, ema20, 
     resistance_zone = highest_20 - (price_range * SR_MARGIN)
     support_zone = lowest_20 + (price_range * SR_MARGIN)
 
+    # 3. Vòt 4 Estrateji yo
     call_4 = sum(1 for v in votes_4.values() if v == "CALL")
     put_4 = sum(1 for v in votes_4.values() if v == "PUT")
 
+    # 4. Pullback 7W-3L
     c_minus_1 = window[-1]
     c_minus_2 = window[-2]
     c_minus_3 = window[-3]
@@ -576,7 +581,7 @@ def evaluate_final_signal(window, votes_4, rsi, prev_rsi, adx, prev_adx, ema20, 
         f"ADX={adx:.1f} V4=({call_4}C/{put_4}P) SUP={support_zone:.6f} RES={resistance_zone:.6f}"
     )
 
-    # --- POU CALL: 7W3L_PULLBACK dwe gen omwen 1 konfimasyon nan 4 estrateji yo (call_4 >= 1) ---
+    # --- CALL: Egzije omwen 1 nivo (call_4 >= 1) menm nan 7W3L_PULLBACK ---
     if price > ema20 and price > ema50 and price < resistance_zone and (CALL_RSI_MIN <= rsi <= CALL_RSI_MAX):
         if put_4 == 0 and ((pullback_call and call_4 >= 1) or (call_4 >= 2 and rsi > prev_rsi)):
             reason = f"7W3L+4STRAT_{call_4}/4" if pullback_call else f"4STRAT_{call_4}/4"
@@ -601,7 +606,7 @@ def evaluate_final_signal(window, votes_4, rsi, prev_rsi, adx, prev_adx, ema20, 
                 "candle_time": c_minus_1["time"]
             }, f"{diag} CALL_OK ({reason}, conf={conf_pct}%)"
 
-    # --- POU PUT: 7W3L_PULLBACK dwe gen omwen 1 konfimasyon nan 4 estrateji yo (put_4 >= 1) ---
+    # --- PUT: Egzije omwen 1 nivo (put_4 >= 1) menm nan 7W3L_PULLBACK ---
     if price < ema20 and price < ema50 and price > support_zone and (PUT_RSI_MIN <= rsi <= PUT_RSI_MAX):
         if call_4 == 0 and ((pullback_put and put_4 >= 1) or (put_4 >= 2 and rsi < prev_rsi)):
             reason = f"7W3L+4STRAT_{put_4}/4" if pullback_put else f"4STRAT_{put_4}/4"
@@ -693,7 +698,7 @@ def score_setup_quality(candles):
     window = candles[-80:] if len(candles) >= 80 else candles
     adx_series = calc_adx_series(window, ADX_PERIOD)
     adx_val = adx_series[-1]
-    if adx_val is not None and adx_val >= ADX_MIN:
+    if adx_val is not None and ADX_MIN <= adx_val <= ADX_MAX:
         score += min(20.0, adx_val - ADX_MIN + 5.0)
 
     return round(score, 2)
