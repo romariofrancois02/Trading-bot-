@@ -1,4 +1,3 @@
-
 import os
 import sys
 import json
@@ -24,7 +23,7 @@ MIN_CONFIDENCE = 86
 MIN_STRATEGY_VOTES = 3
 
 PRE_ALERT_MAX = 20.0
-PRE_ALERT_MIN = 6.0
+PRE_ALERT_MIN = 10.0
 CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 0.0
 
@@ -76,7 +75,6 @@ pair_cooldown = {}
 last_scan_time = time.time()
 
 # PREPARE: yon sèl fwa pou chak pè / chak bouji.
-# Si Telegram pa voye mesaj la, li ka eseye ankò.
 prepare_sent_candles = set()
 
 
@@ -1256,7 +1254,8 @@ def run_live_stream(
     connected_symbols = set()
     last_prices = {}
     signals_sent = 0
-    candidate_alert = None
+    # Kenbe PREPARE yo pa bouji/pè pou konfimasyon nan dènye segonn oswa anile
+    prepared_by_key = {}
     last_eval_by_sym = {}
     active_trade = None
     event_name = ""
@@ -1266,11 +1265,11 @@ def run_live_stream(
         bar_time,
         quote_price,
         sec_left,
-        signal_data
+        signal_data,
+        prep_info=None
     ):
         nonlocal signals_sent
         nonlocal active_trade
-        nonlocal candidate_alert
 
         payout = payout_map.get(sym, MIN_PAYOUT)
 
@@ -1300,11 +1299,7 @@ def run_live_stream(
             )
             return False
 
-        if (
-            candidate_alert is None
-            or candidate_alert.get("symbol") != sym
-            or not candidate_alert.get("pre_sent")
-        ):
+        if prep_info is None or not prep_info.get("pre_sent"):
             send_pre_signal_pair_alert(
                 sym,
                 payout,
@@ -1339,7 +1334,7 @@ def run_live_stream(
                 "last_price": quote_price
             }
 
-            candidate_alert = None
+            prepared_by_key.pop((sym, bar_time), None)
 
             log(
                 f"{sym}: SENT {signal_data['direction']} "
@@ -1381,12 +1376,6 @@ def run_live_stream(
                 and active_trade is None
             ):
                 return "stop"
-
-            if (
-                candidate_alert is not None
-                and (now - candidate_alert["ts"]) > 22.0
-            ):
-                candidate_alert = None
 
             if (
                 active_trade is None
@@ -1527,10 +1516,13 @@ def run_live_stream(
 
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
+                closed_key = (symbol, clean_bar["time"])
+                prep_info = prepared_by_key.pop(closed_key, None)
+
                 if (
-                    candidate_alert is not None
-                    and candidate_alert["symbol"] == symbol
-                    and candidate_alert["bar_time"] == clean_bar["time"]
+                    prep_info is not None
+                    and not prep_info.get("final_sent")
+                    and signals_sent < MAX_SIGNALS_PER_RUN
                 ):
                     closed_window = histories[symbol][-CANDLE_LIMIT:]
 
@@ -1550,11 +1542,12 @@ def run_live_stream(
                             clean_bar["time"],
                             clean_bar["close"],
                             1,
-                            sig_closed
+                            sig_closed,
+                            prep_info=prep_info
                         ):
                             active_trade["entry_price"] = price
 
-                    else:
+                    elif prep_info.get("pre_sent") and not prep_info.get("cancelled_sent"):
                         log(
                             f"{symbol}: Not confirmed at close "
                             f"({diag_closed})."
@@ -1562,10 +1555,8 @@ def run_live_stream(
 
                         send_cancelled_pair_alert(
                             symbol,
-                            candidate_alert["direction"]
+                            prep_info["direction"]
                         )
-
-                    candidate_alert = None
 
                 current_bars[symbol] = {
                     "time": bucket,
@@ -1587,7 +1578,7 @@ def run_live_stream(
             ) - feed_time
 
             # =================================================
-            # PREPARE — YON SÈL FWA POU CHAK PÈ / CHAK BOUJI
+            # PREPARE — YON SÈL FWA POU CHAK PÈ / CHAK BOUJI (10s - 20s)
             # =================================================
             prepare_key = (symbol, current["time"])
 
@@ -1616,14 +1607,17 @@ def run_live_stream(
                         )
 
                         if signal_data:
+                            # Make PREPARE strictly once per pair per candle
+                            prepare_sent_candles.add(prepare_key)
+
                             entry_time_str = datetime.fromtimestamp(
                                 entry_ts,
                                 tz=USER_TZ
                             ).strftime("%I:%M:%S %p")
 
                             sec_left = max(
-                                1,
-                                int(round(seconds_left_in_bar))
+                                10,
+                                min(20, int(round(seconds_left_in_bar)))
                             )
 
                             payout = payout_map.get(
@@ -1640,17 +1634,17 @@ def run_live_stream(
                                 signal_data["rsi"]
                             )
 
-                            # KOREKSYON:
-                            # Make PREPARE one-time only after successful delivery.
-                            if pre_ok:
-                                prepare_sent_candles.add(prepare_key)
+                            if not pre_ok:
+                                prepare_sent_candles.discard(prepare_key)
 
-                            candidate_alert = {
+                            prepared_by_key[prepare_key] = {
                                 "symbol": symbol,
                                 "bar_time": current["time"],
                                 "direction": signal_data["direction"],
                                 "ts": now,
-                                "pre_sent": pre_ok
+                                "pre_sent": pre_ok,
+                                "final_sent": False,
+                                "cancelled_sent": False
                             }
 
                             log(
@@ -1660,12 +1654,13 @@ def run_live_stream(
                             )
 
             # =================================================
-            # FINAL CONFIRMATION — PARAMÈT ORIJINAL YO
+            # FINAL CONFIRMATION — DÈNYE SEGONN YO (0s - 3s)
             # =================================================
             if (
                 CONFIRM_WINDOW_MIN <= seconds_left_in_bar
                 <= CONFIRM_WINDOW_MAX
                 and not current.get("final_verified")
+                and signals_sent < MAX_SIGNALS_PER_RUN
             ):
                 window = build_live_window(
                     symbol,
@@ -1684,30 +1679,37 @@ def run_live_stream(
                         next_candle_time=entry_ts
                     )
 
+                    prep_info = prepared_by_key.get(prepare_key)
+
                     if signal_data:
                         current["final_verified"] = True
 
-                        emit_final_signal(
+                        if emit_final_signal(
                             symbol,
                             current["time"],
                             price,
                             seconds_left_in_bar,
-                            signal_data
-                        )
+                            signal_data,
+                            prep_info=prep_info
+                        ):
+                            if prep_info is not None:
+                                prep_info["final_sent"] = True
 
                     elif seconds_left_in_bar <= 1.0:
                         current["final_verified"] = True
 
                         if (
-                            candidate_alert is not None
-                            and candidate_alert["symbol"] == symbol
+                            prep_info is not None
+                            and prep_info.get("pre_sent")
+                            and not prep_info.get("final_sent")
+                            and not prep_info.get("cancelled_sent")
                         ):
+                            prep_info["cancelled_sent"] = True
+
                             send_cancelled_pair_alert(
                                 symbol,
-                                candidate_alert["direction"]
+                                prep_info["direction"]
                             )
-
-                            candidate_alert = None
 
     finally:
         response.close()
