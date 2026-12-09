@@ -24,7 +24,7 @@ MIN_STRATEGY_VOTES = 3          # Egzije 3/4 oswa 4/4 estrateji ansanm
 
 PRE_ALERT_MAX = 20.0            # Voye PREPARE nan dènye 6s–20s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 0.5        # Verifikasyon final nan dènye 0s–3s
+CONFIRM_WINDOW_MAX = 1.0        # Verifikasyon final nan dènye 0s–3s
 CONFIRM_WINDOW_MIN = 0.0
 
 MAX_SIGNALS_PER_RUN = 1
