@@ -76,7 +76,7 @@ pair_cooldown = {}
 last_scan_time = time.time()
 
 # PREPARE: yon sèl fwa pou chak pè / chak bouji.
-# Si Telegram pa voye mesaj la, li ka eseye ankò.
+
 prepare_sent_candles = set()
 
 
