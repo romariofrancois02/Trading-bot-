@@ -162,8 +162,10 @@ def should_rescan_pairs():
 
 def api_get(path, params=None, stream=False):
     url = BASE_URL + path
-    attempts = 1 if stream else 4
-    backoffs = (0.8, 1.5, 2.5)
+    # Pa fè gwo rafal demann sou OTCharts; 503/502/504 se souvan
+    # erè tanporè sèvis la. Retry ak backoff pi long.
+    attempts = 1 if stream else 5
+    backoffs = (2.0, 4.0, 8.0, 12.0)
 
     for attempt in range(1, attempts + 1):
         response = None
@@ -191,11 +193,21 @@ def api_get(path, params=None, stream=False):
 
             if response.status_code in (502, 503, 504):
                 status = response.status_code
+                body = (response.text or "")[:240].replace("\n", " ")
+                retry_header = response.headers.get("Retry-After")
                 response.close()
                 if attempt < attempts:
-                    time.sleep(backoffs[min(attempt - 1, 2)])
+                    delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
+                    try:
+                        if retry_header:
+                            delay = max(delay, min(60.0, float(retry_header)))
+                    except (TypeError, ValueError):
+                        pass
+                    time.sleep(delay)
                     continue
-                raise requests.HTTPError(f"{status} Server Error for url: {url}")
+                raise requests.HTTPError(
+                    f"{status} Server Error for url: {url}; body={body or 'empty'}"
+                )
 
             if response.status_code in (401, 402, 403, 500):
                 status = response.status_code
@@ -686,7 +698,8 @@ def download_all_histories(eligible):
         enriched["setup_score"] = score_setup_quality(candles) if candles else 0
         return enriched, candles
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    # De 6 a 2 worker pou evite frape endpoint istwa a ak 30 demann an menm tan.
+    with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(fetch, item) for item in eligible]
         for future in as_completed(futures):
             try:
@@ -704,7 +717,8 @@ def download_all_histories(eligible):
 def download_histories_with_retry(eligible, deadline):
     """Re-eseye telechaje istwa bouji yo si OTCharts bay 502/503/504."""
     attempt = 0
-    wait_steps = (5, 10, 15, 20, 25)
+    # Pa re-lanse tout 30 pè yo chak 5 segonn pandan sèvis la ap bay 503.
+    wait_steps = (15, 25, 40, 55, 60)
     while time.time() < deadline:
         attempt += 1
         histories, ranked = download_all_histories(eligible)
