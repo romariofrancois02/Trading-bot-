@@ -76,7 +76,7 @@ pair_cooldown = {}
 last_scan_time = time.time()
 
 # PREPARE: yon sèl fwa pou chak pè / chak bouji.
-
+# li sipoze voye yon sèl prepare pou yon mache.
 prepare_sent_candles = set()
 
 
