@@ -18,10 +18,10 @@ BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 TIMEFRAME = 60                  # Graf 1 minit (M1)
 EXPIRATION = 60                 # Ekspirasyon 60 segonn (1 minit)
-MIN_PAYOUT = 85.0               # Minimòm 85% payout sou OTC
+MIN_PAYOUT = 89.0               # Minimòm 85% payout sou OTC
 PRE_ALERT_MAX = 20.0            # Voye PREPARE nan dènye 6s–20s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 3.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
+CONFIRM_WINDOW_MAX = 1.0        # Verifikasyon final nan dènye 0s–3s anvan fèmti bouji a
 CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1         # Kanpe otomatikman aprè 1 sèl siyal
 MAX_WAIT_SECONDS = 360          # Chèche yon opòtinite nan 6 minit max
@@ -41,7 +41,7 @@ PUT_RSI_MIN = 38.5
 PUT_RSI_MAX = 58.0
 
 ADX_MIN = 23.5                  # Fòs tandans minimòm
-MIN_CONFIDENCE = 90             # Egzije >= 90% konfyans
+MIN_CONFIDENCE = 80             # Egzije >= 90% konfyans
 ADX_FALL_TOLERANCE = 1.5        # Tolerans 1.5 pwen pandan pullback la
 SR_LOOKBACK = 20                # 20 dènye bouji ki fèmen pou Support/Resistance
 SR_MARGIN = 0.08                # 8% marge pou Support & Resistance
