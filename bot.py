@@ -71,6 +71,7 @@ logging.basicConfig(
 _thread_local = threading.local()
 
 sent_candles = {}
+sent_pre_bars = set()
 pair_cooldown = {}
 last_scan_time = time.time()
 
@@ -156,6 +157,18 @@ def can_send_signal(pair, next_candle_time, commit=False):
     if commit:
         sent_candles[pair] = next_candle_time
     return True, "ok"
+
+
+def can_send_pre_alert(bar_time, commit=False):
+    b_time = int(bar_time)
+    if b_time in sent_pre_bars:
+        return False
+    if commit:
+        sent_pre_bars.add(b_time)
+        if len(sent_pre_bars) > 300:
+            for old_t in sorted(sent_pre_bars)[:-150]:
+                sent_pre_bars.discard(old_t)
+    return True
 
 
 def register_loss(pair):
@@ -771,7 +784,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     active_trade = None
     event_name = ""
 
-    def emit_final_signal(sym, bar_time, quote_price, sec_left, signal_data):
+    def emit_final_signal(sym, bar_time, quote_price, signal_data):
         nonlocal signals_sent, active_trade, candidate_alert
         payout = payout_map.get(sym, MIN_PAYOUT)
         if payout < MIN_PAYOUT or signal_data["win_prob"] < MIN_CONFIDENCE:
@@ -784,17 +797,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         if not allowed:
             log(f"{sym}: Blocked ({reason}) for {entry_time_str}.")
             return False
-
-        if candidate_alert is None or candidate_alert.get("symbol") != sym or not candidate_alert.get("pre_sent"):
-            send_pre_signal_pair_alert(
-                sym,
-                payout,
-                entry_time_str,
-                max(1, int(round(sec_left))),
-                signal_data["direction"],
-                signal_data["rsi"]
-            )
-            time.sleep(0.25)
 
         msg = format_signal_message(
             sym,
@@ -833,9 +835,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             if signals_sent >= MAX_SIGNALS_PER_RUN and active_trade is None:
                 return "stop"
-
-            if candidate_alert is not None and (now - candidate_alert["ts"]) > 22.0:
-                candidate_alert = None
 
             if active_trade is None and should_rescan_pairs(has_recent_signal=False):
                 log("Refreshing pairs dynamically...")
@@ -929,7 +928,12 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 histories.setdefault(symbol, []).append(clean_bar)
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
-                if candidate_alert is not None and candidate_alert["symbol"] == symbol and candidate_alert["bar_time"] == clean_bar["time"]:
+                if (
+                    candidate_alert is not None
+                    and candidate_alert["symbol"] == symbol
+                    and candidate_alert["bar_time"] == clean_bar["time"]
+                    and not candidate_alert.get("resolved")
+                ):
                     closed_window = histories[symbol][-CANDLE_LIMIT:]
                     next_candle_ts = compute_utc5_entry_timestamp(clean_bar["time"])
                     sig_closed, diag_closed = evaluate_candles(
@@ -937,12 +941,18 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         symbol=symbol,
                         next_candle_time=next_candle_ts
                     )
-                    if sig_closed:
-                        if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], 1, sig_closed):
+                    candidate_alert["resolved"] = True
+                    if sig_closed and sig_closed["direction"] == candidate_alert["direction"]:
+                        if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], sig_closed):
                             active_trade["entry_price"] = price
                     else:
                         log(f"{symbol}: Not confirmed at close ({diag_closed}).")
                         send_cancelled_pair_alert(symbol, candidate_alert["direction"])
+                        candidate_alert = None
+
+                if candidate_alert is not None and candidate_alert["bar_time"] == clean_bar["time"]:
+                    if not candidate_alert.get("resolved"):
+                        send_cancelled_pair_alert(candidate_alert["symbol"], candidate_alert["direction"])
                     candidate_alert = None
 
                 current_bars[symbol] = {
@@ -956,16 +966,17 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left_in_bar = (current["time"] + TIMEFRAME) - feed_time
 
-            if PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
-                if now - last_eval_by_sym.get(symbol, 0.0) >= 2.0:
+            # 1 sèl PREPARE pou tout bouji a nan espas 6s–20s
+            if candidate_alert is None and PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
+                if current["time"] not in sent_pre_bars and (now - last_eval_by_sym.get(symbol, 0.0) >= 2.0):
                     last_eval_by_sym[symbol] = now
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
                         entry_ts = compute_utc5_entry_timestamp(current["time"])
                         signal_data, diag = evaluate_candles(window, symbol=symbol, next_candle_time=entry_ts)
-                        if signal_data:
+                        if signal_data and can_send_pre_alert(current["time"], commit=True):
                             entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
-                            sec_left = max(1, int(round(seconds_left_in_bar)))
+                            sec_left = max(int(PRE_ALERT_MIN), min(int(PRE_ALERT_MAX), int(round(seconds_left_in_bar))))
                             payout = payout_map.get(symbol, MIN_PAYOUT)
                             pre_ok = send_pre_signal_pair_alert(
                                 symbol,
@@ -980,23 +991,30 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                                 "bar_time": current["time"],
                                 "direction": signal_data["direction"],
                                 "ts": now,
-                                "pre_sent": pre_ok
+                                "pre_sent": pre_ok,
+                                "resolved": False
                             }
                             log(f"{symbol}: PREPARE {signal_data['direction']} ({signal_data['win_prob']}%) -> {diag}")
 
-            if CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
+            # Verifikasyon nan 3s: konfime -> SIGNAL, pa konfime -> ANILE
+            if (
+                candidate_alert is not None
+                and candidate_alert["symbol"] == symbol
+                and candidate_alert["bar_time"] == current["time"]
+                and not candidate_alert.get("resolved")
+                and CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX
+            ):
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
                     entry_ts = compute_utc5_entry_timestamp(current["time"])
                     signal_data, diag = evaluate_candles(window, symbol=symbol, next_candle_time=entry_ts)
-                    if signal_data:
-                        current["final_verified"] = True
-                        emit_final_signal(symbol, current["time"], price, seconds_left_in_bar, signal_data)
+                    if signal_data and signal_data["direction"] == candidate_alert["direction"]:
+                        candidate_alert["resolved"] = True
+                        emit_final_signal(symbol, current["time"], price, signal_data)
                     elif seconds_left_in_bar <= 1.0:
-                        current["final_verified"] = True
-                        if candidate_alert is not None and candidate_alert["symbol"] == symbol:
-                            send_cancelled_pair_alert(symbol, candidate_alert["direction"])
-                            candidate_alert = None
+                        candidate_alert["resolved"] = True
+                        send_cancelled_pair_alert(symbol, candidate_alert["direction"])
+                        candidate_alert = None
 
     finally:
         response.close()
