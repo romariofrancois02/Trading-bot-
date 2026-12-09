@@ -30,7 +30,7 @@ CONFIRM_WINDOW_MIN = 0.0
 MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 360
 MAX_STREAM_PAIRS = 5
-RESCAN_INTERVAL = 90            # Rafrechi pè yo chak 90s pou pa kole
+RESCAN_INTERVAL = 240           # Rafrechi chak 4 minit pou evite 503 sou /v1/candles
 
 EMA_FAST_PERIOD = 20
 EMA_PERIOD = 50
@@ -49,7 +49,7 @@ LOSS_COOLDOWN_SECONDS = 1800    # Pòz 30m apre pèt sou menm pè a
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 60
-MAX_RECONNECTS = 6
+MAX_RECONNECTS = 8
 
 API_CONNECT_TIMEOUT = 4
 API_READ_TIMEOUT = 10
@@ -100,7 +100,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro/16.0",
+            "User-Agent": "RomarioPro/16.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -166,8 +166,8 @@ def register_loss(pair):
 
 def api_get(path, params=None, stream=False):
     url = BASE_URL + path
-    attempts = 1 if stream else 4
-    backoffs = (0.8, 1.5, 2.5)
+    attempts = 1 if stream else 5
+    backoffs = (1.0, 2.0, 3.5, 5.0)
 
     for attempt in range(1, attempts + 1):
         response = None
@@ -213,7 +213,7 @@ def api_get(path, params=None, stream=False):
                 status_code = response.status_code
                 response.close()
                 if attempt < 2:
-                    time.sleep(0.4)
+                    time.sleep(0.5)
                     continue
                 raise requests.HTTPError(f"{status_code} Server Error for url: {url}")
 
@@ -514,7 +514,6 @@ def evaluate_four_strategies(window, votes_4, rsi, prev_rsi, adx, ema20, ema50, 
     if adx < ADX_MIN or ema_gap < EMA_GAP_MIN:
         return None, f"weak_market (adx={adx:.1f}, gap={ema_gap:.6f})"
 
-    # Konfimasyon apre kasir: si bouji anvan an kase yon nivo, bouji aktyèl la dwe konfime menm sans lan
     recent_sr = window[-(SR_LOOKBACK + 2):-2] if len(window) >= SR_LOOKBACK + 2 else window[:-2]
     if recent_sr:
         prev_high = max(c["high"] for c in recent_sr)
@@ -697,13 +696,14 @@ def download_all_histories(eligible):
     log(f"Scanning {len(eligible)} OTC pairs (payout >= {MIN_PAYOUT:.0f}%, votes >= {MIN_STRATEGY_VOTES}/4, conf >= {MIN_CONFIDENCE}%)...")
 
     def fetch_and_score(item):
+        time.sleep(0.15)
         candles = get_candles(item["symbol"])
         setup_score = score_setup_quality(candles) if candles else 0.0
         enriched = dict(item)
         enriched["setup_score"] = setup_score
         return enriched, candles
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         futures = {executor.submit(fetch_and_score, item): item for item in eligible}
         for future in as_completed(futures):
             try:
@@ -718,20 +718,29 @@ def download_all_histories(eligible):
     return histories, ranked
 
 
-def refresh_ranked_pairs(eligible, histories):
+def refresh_ranked_pairs(eligible, histories, current_ranked):
     ranked = []
     for item in eligible:
         sym = item["symbol"]
         if not is_pair_allowed(sym, payout=item["payout"]):
             continue
-        candles = get_candles(sym) or histories.get(sym)
+        try:
+            time.sleep(0.2)
+            candles = get_candles(sym)
+            if candles:
+                histories[sym] = candles
+        except Exception:
+            candles = histories.get(sym)
+
         if candles:
-            histories[sym] = candles
             enriched = dict(item)
             enriched["setup_score"] = score_setup_quality(candles)
             ranked.append(enriched)
+
+    if not ranked:
+        return current_ranked
     ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
-    return ranked if ranked else None
+    return ranked
 
 
 def finalize_pending_trade(pending, last_prices):
@@ -871,7 +880,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             try:
                 price = float(data["price"])
-                raw_feed_ts = normalize_ts(data["time"])
             except (KeyError, TypeError, ValueError):
                 continue
 
@@ -887,7 +895,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     return "stop"
                 continue
 
-            # Sèvi ak lè reyèl sistèm lan pou bucket 1 minit lan pou pa gen dekale lè
             bucket = (int(now) // TIMEFRAME) * TIMEFRAME
 
             if symbol not in current_bars:
@@ -949,7 +956,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left_in_bar = (current["time"] + TIMEFRAME) - now
 
-            # Voye PREPARE yon sèl fwa pa (symbol, bar_time) nan dènye 6s–20s
             prep_key = (symbol, current["time"])
             if candidate_alert is None and prep_key not in sent_prepare_keys and PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
                 if now - last_eval_by_sym.get(symbol, 0.0) >= 3.0:
@@ -1049,11 +1055,15 @@ def main():
                 sys.stdout.flush()
                 os._exit(0)
             if status == "rescan":
-                refreshed = refresh_ranked_pairs(eligible, histories)
-                if refreshed:
-                    ranked = refreshed
-                    current_bars.clear()
-                    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
+                try:
+                    eligible_fresh = get_eligible_symbols()
+                    if eligible_fresh:
+                        eligible = eligible_fresh
+                except Exception:
+                    pass
+                ranked = refresh_ranked_pairs(eligible, histories, ranked)
+                current_bars.clear()
+                active_limit = min(MAX_STREAM_PAIRS, len(ranked))
                 continue
             reconnects += 1
             if reconnects > MAX_RECONNECTS:
