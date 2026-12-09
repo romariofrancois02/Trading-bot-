@@ -75,6 +75,7 @@ _thread_local = threading.local()
 sent_candles = {}          # pair -> entry candle timestamp
 pair_cooldown = {}         # pair -> unix timestamp
 last_scan_time = time.time()
+unsupported_candle_symbols = set()  # senbol API a make "not served by this instance"
 
 
 class StreamRateLimitError(Exception):
@@ -196,6 +197,11 @@ def api_get(path, params=None, stream=False):
                 body = (response.text or "")[:240].replace("\n", " ")
                 retry_header = response.headers.get("Retry-After")
                 response.close()
+                # Sa a se pa yon pann tanporè: instance sa a pa sèvi senbòl la.
+                if "not served by this instance" in body.lower():
+                    raise requests.HTTPError(
+                        f"{status} symbol unavailable on this instance: {body}"
+                    )
                 if attempt < attempts:
                     delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
                     try:
@@ -686,31 +692,42 @@ def get_candles(symbol):
 
 
 def download_all_histories(eligible):
+    """Chèche sèlman jiska 5 pè ki gen istwa bouji valab pou live stream."""
     histories, ranked = {}, []
     log(
-        f"Scanning {len(eligible)} OTC pairs | payout >= {MIN_PAYOUT:.0f}% | "
-        f"votes >= {MIN_STRATEGY_VOTES}/4"
+        f"Checking eligible OTC symbols: {len(eligible)} | "
+        f"collecting up to {MAX_STREAM_PAIRS} stream-ready pairs | "
+        f"payout >= {MIN_PAYOUT:.0f}% | votes >= {MIN_STRATEGY_VOTES}/4"
     )
 
-    def fetch(item):
-        candles = get_candles(item["symbol"])
-        enriched = dict(item)
-        enriched["setup_score"] = score_setup_quality(candles) if candles else 0
-        return enriched, candles
-
-    # De 6 a 2 worker pou evite frape endpoint istwa a ak 30 demann an menm tan.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(fetch, item) for item in eligible]
-        for future in as_completed(futures):
-            try:
-                item, candles = future.result()
-                if candles:
-                    histories[item["symbol"]] = candles
-                    ranked.append(item)
-            except Exception as exc:
-                log(f"History error: {exc}")
+    # Pa voye 32 demann paralèl. Tcheke pi bon payout yo youn apre lòt,
+    # sote senbòl instance la pa sèvi, epi sispann lè nou jwenn 5 pè pare.
+    for item in eligible:
+        symbol = item["symbol"]
+        if symbol in unsupported_candle_symbols:
+            continue
+        try:
+            candles = get_candles(symbol)
+            if not candles:
+                continue
+            histories[symbol] = candles
+            enriched = dict(item)
+            enriched["setup_score"] = score_setup_quality(candles)
+            ranked.append(enriched)
+            log(f"History ready: {symbol} | candles={len(candles)} | payout={item['payout']:.1f}%")
+            if len(ranked) >= MAX_STREAM_PAIRS:
+                break
+        except Exception as exc:
+            message = str(exc)
+            if "not served by this instance" in message.lower():
+                unsupported_candle_symbols.add(symbol)
+                log(f"Skipping unsupported candle symbol: {symbol}")
+            else:
+                log(f"History error {symbol}: {exc}")
 
     ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
+    if unsupported_candle_symbols:
+        log(f"Skipped {len(unsupported_candle_symbols)} symbols not served by this candles instance.")
     return histories, ranked
 
 
@@ -742,6 +759,8 @@ def download_histories_with_retry(eligible, deadline):
 
 def refresh_ranked_pairs(eligible, histories):
     ranked = []
+    # Refresh only pairs already proven usable for both candle history and stream.
+    eligible = [x for x in eligible if x["symbol"] in histories and x["symbol"] not in unsupported_candle_symbols]
     for item in eligible:
         symbol = item["symbol"]
         if not is_pair_allowed(symbol, item["payout"]):
@@ -754,7 +773,12 @@ def refresh_ranked_pairs(eligible, histories):
                 row["setup_score"] = score_setup_quality(candles)
                 ranked.append(row)
         except Exception as exc:
-            log(f"Refresh error {symbol}: {exc}")
+            if "not served by this instance" in str(exc).lower():
+                unsupported_candle_symbols.add(symbol)
+                histories.pop(symbol, None)
+                log(f"Refresh skipped unsupported symbol: {symbol}")
+            else:
+                log(f"Refresh error {symbol}: {exc}")
     ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
     return ranked
 
