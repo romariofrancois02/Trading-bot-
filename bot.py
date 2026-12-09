@@ -25,7 +25,7 @@ MIN_STRATEGY_VOTES = 3
 
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 1.0
+CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 0.0
 
 MAX_SIGNALS_PER_RUN = 1
@@ -44,7 +44,7 @@ CALL_RSI_MAX = 68.0
 PUT_RSI_MIN = 32.0
 PUT_RSI_MAX = 58.0
 
-ADX_MIN = 23.0
+ADX_MIN = 20.0
 SR_LOOKBACK = 20
 LOSS_COOLDOWN_SECONDS = 1800
 
@@ -75,7 +75,8 @@ sent_candles = {}
 pair_cooldown = {}
 last_scan_time = time.time()
 
-# Yon sèl PREPARE pou pi bon pè a pou chak bouji.
+# PREPARE: yon sèl fwa pou chak pè / chak bouji.
+# Si Telegram pa voye mesaj la, li ka eseye ankò.
 prepare_sent_candles = set()
 
 
@@ -565,7 +566,7 @@ def calc_adx_series(candles, period=ADX_PERIOD):
 
 
 # =====================================================
-# 4 ESTRATEJI YO (MINIMÒM 3/4)
+# 4 ESTRATEJI YO (MINIMÒM 3/4) + KONFIMASYON APRE KASIR
 # =====================================================
 def compute_four_strategy_votes(
     window,
@@ -579,6 +580,7 @@ def compute_four_strategy_votes(
     c_prev = window[-2]
     price = c_curr["close"]
 
+    # 1. AUTO_CHART
     auto_chart = None
 
     if (
@@ -595,6 +597,7 @@ def compute_four_strategy_votes(
     ):
         auto_chart = "PUT"
 
+    # 2. LEVELS_PLUS
     levels_plus = None
 
     recent_10 = (
@@ -640,6 +643,7 @@ def compute_four_strategy_votes(
         ):
             levels_plus = "PUT"
 
+    # 3. POC_30
     poc_30 = None
 
     win_30 = (
@@ -668,6 +672,7 @@ def compute_four_strategy_votes(
         ):
             poc_30 = "PUT"
 
+    # 4. POC_120
     poc_120 = None
 
     win_120 = (
@@ -894,6 +899,7 @@ def evaluate_candles(
         return None, "not_enough_candles"
 
     window = candles[-100:] if len(candles) >= 100 else candles
+
     closes = [c["close"] for c in window]
 
     ema20_vals = calc_ema_aligned(
@@ -1215,29 +1221,6 @@ def finalize_pending_trade(pending, last_prices):
         log(f"{sym}: Missing entry/exit tick. Stopping bot.")
 
 
-# =====================================================
-# SELEKSYON PI BON KANDIDA A
-# =====================================================
-def candidate_rank(candidate):
-    """
-    Pi bon kandida a klase dapre:
-    1. Kantite estrateji ki dakò (4 pi bon pase 3).
-    2. Konfyans.
-    3. ADX.
-    4. Payout.
-    5. Setup score istorik.
-    """
-    sig = candidate["signal_data"]
-
-    return (
-        sig["passed_rules"],
-        sig["win_prob"],
-        sig["adx"],
-        candidate["payout"],
-        candidate.get("setup_score", 0.0)
-    )
-
-
 def run_live_stream(
     monitored,
     histories,
@@ -1251,11 +1234,6 @@ def run_live_stream(
 
     payout_map = {
         item["symbol"]: item["payout"]
-        for item in monitored
-    }
-
-    setup_score_map = {
-        item["symbol"]: item.get("setup_score", 0.0)
         for item in monitored
     }
 
@@ -1278,115 +1256,10 @@ def run_live_stream(
     connected_symbols = set()
     last_prices = {}
     signals_sent = 0
-
-    # Kandida yo klase pa bouji.
-    prepare_candidates = {}
-
-    # Lis pè ki deja pase nan evalyasyon pou bouji a.
-    prepare_evaluated = {}
-
-    # Anpeche plis pase yon PREPARE pou menm bouji a.
-    prepared_bars = set()
-
-    # Sèl kandida ki gen dwa rive nan verifikasyon final.
     candidate_alert = None
-
     last_eval_by_sym = {}
     active_trade = None
     event_name = ""
-
-    def cancel_selected_candidate(reason):
-        nonlocal candidate_alert
-
-        if candidate_alert is None:
-            return
-
-        sym = candidate_alert["symbol"]
-        direction = candidate_alert["direction"]
-
-        log(
-            f"{sym}: Candidate cancelled ({reason})."
-        )
-
-        if candidate_alert.get("pre_sent"):
-            send_cancelled_pair_alert(sym, direction)
-
-        candidate_alert = None
-
-    def select_best_candidate(bar_time, sec_left):
-        nonlocal candidate_alert
-
-        if candidate_alert is not None:
-            return
-
-        if bar_time in prepared_bars:
-            return
-
-        candidates = prepare_candidates.get(bar_time, {})
-
-        if not candidates:
-            prepared_bars.add(bar_time)
-            log(
-                f"No valid PREPARE candidate for candle {bar_time}."
-            )
-            return
-
-        best = max(
-            candidates.values(),
-            key=candidate_rank
-        )
-
-        sym = best["symbol"]
-        payout = best["payout"]
-        signal_data = best["signal_data"]
-
-        entry_ts = compute_utc5_entry_timestamp(bar_time)
-
-        entry_time_str = datetime.fromtimestamp(
-            entry_ts,
-            tz=USER_TZ
-        ).strftime("%I:%M:%S %p")
-
-        prepared_bars.add(bar_time)
-
-        candidate_alert = {
-            "symbol": sym,
-            "bar_time": bar_time,
-            "direction": signal_data["direction"],
-            "signal_data": signal_data,
-            "payout": payout,
-            "ts": time.time(),
-            "pre_sent": False,
-            "final_verified": False
-        }
-
-        log(
-            f"BEST CANDIDATE: {sym} "
-            f"{signal_data['direction']} | "
-            f"votes={signal_data['passed_rules']}/4 | "
-            f"confidence={signal_data['win_prob']}% | "
-            f"ADX={signal_data['adx']:.1f} | "
-            f"payout={payout:.0f}%"
-        )
-
-        pre_ok = send_pre_signal_pair_alert(
-            sym,
-            payout,
-            entry_time_str,
-            max(1, int(round(sec_left))),
-            signal_data["direction"],
-            signal_data["rsi"]
-        )
-
-        if pre_ok:
-            candidate_alert["pre_sent"] = True
-            prepare_sent_candles.add(("BEST", bar_time))
-            log(f"{sym}: SINGLE PREPARE sent.")
-        else:
-            log(
-                f"{sym}: PREPARE delivery failed. "
-                f"Only this selected pair can be retried."
-            )
 
     def emit_final_signal(
         sym,
@@ -1399,25 +1272,11 @@ def run_live_stream(
         nonlocal active_trade
         nonlocal candidate_alert
 
-        # Pa gen okenn lòt pè ki gen dwa voye SIGNAL.
-        if candidate_alert is None:
-            return False
-
-        if (
-            candidate_alert["symbol"] != sym
-            or candidate_alert["bar_time"] != bar_time
-        ):
-            return False
-
-        if signal_data["direction"] != candidate_alert["direction"]:
-            return False
-
         payout = payout_map.get(sym, MIN_PAYOUT)
 
         if (
             payout < MIN_PAYOUT
             or signal_data["win_prob"] < MIN_CONFIDENCE
-            or signal_data["passed_rules"] < MIN_STRATEGY_VOTES
         ):
             return False
 
@@ -1431,7 +1290,7 @@ def run_live_stream(
         allowed, reason = can_send_signal(
             sym,
             entry_ts,
-            commit=False
+            commit=True
         )
 
         if not allowed:
@@ -1441,9 +1300,12 @@ def run_live_stream(
             )
             return False
 
-        # Si PREPARE pa t rive, eseye voye li pou menm pè a.
-        if not candidate_alert.get("pre_sent"):
-            pre_ok = send_pre_signal_pair_alert(
+        if (
+            candidate_alert is None
+            or candidate_alert.get("symbol") != sym
+            or not candidate_alert.get("pre_sent")
+        ):
+            send_pre_signal_pair_alert(
                 sym,
                 payout,
                 entry_time_str,
@@ -1452,10 +1314,7 @@ def run_live_stream(
                 signal_data["rsi"]
             )
 
-            if pre_ok:
-                candidate_alert["pre_sent"] = True
-
-            time.sleep(0.2)
+            time.sleep(0.25)
 
         msg = format_signal_message(
             sym,
@@ -1466,19 +1325,6 @@ def run_live_stream(
         )
 
         if send_telegram_fn(msg):
-            # Make commit only after Telegram accepts the SIGNAL.
-            allowed, reason = can_send_signal(
-                sym,
-                entry_ts,
-                commit=True
-            )
-
-            if not allowed:
-                log(
-                    f"{sym}: Signal commit blocked ({reason})."
-                )
-                return False
-
             should_rescan_pairs(has_recent_signal=True)
 
             signals_sent += 1
@@ -1493,14 +1339,15 @@ def run_live_stream(
                 "last_price": quote_price
             }
 
+            candidate_alert = None
+
             log(
-                f"{sym}: SENT FINAL {signal_data['direction']} "
+                f"{sym}: SENT {signal_data['direction']} "
                 f"({signal_data['reason']}, "
                 f"conf={signal_data['win_prob']}%) "
                 f"-> {entry_time_str}"
             )
 
-            candidate_alert = None
             return True
 
         return False
@@ -1534,6 +1381,12 @@ def run_live_stream(
                 and active_trade is None
             ):
                 return "stop"
+
+            if (
+                candidate_alert is not None
+                and (now - candidate_alert["ts"]) > 22.0
+            ):
+                candidate_alert = None
 
             if (
                 active_trade is None
@@ -1674,55 +1527,45 @@ def run_live_stream(
 
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
-                # Si kandida chwazi a rive nan fèmti bouji a,
-                # verifye menm pè sa a sèlman.
                 if (
                     candidate_alert is not None
                     and candidate_alert["symbol"] == symbol
                     and candidate_alert["bar_time"] == clean_bar["time"]
                 ):
-                    if not candidate_alert.get("final_verified"):
-                        closed_window = histories[symbol][-CANDLE_LIMIT:]
+                    closed_window = histories[symbol][-CANDLE_LIMIT:]
 
-                        next_candle_ts = compute_utc5_entry_timestamp(
-                            clean_bar["time"]
-                        )
+                    next_candle_ts = compute_utc5_entry_timestamp(
+                        clean_bar["time"]
+                    )
 
-                        sig_closed, diag_closed = evaluate_candles(
-                            closed_window,
-                            symbol=symbol,
-                            next_candle_time=next_candle_ts
-                        )
+                    sig_closed, diag_closed = evaluate_candles(
+                        closed_window,
+                        symbol=symbol,
+                        next_candle_time=next_candle_ts
+                    )
 
-                        if (
+                    if sig_closed:
+                        if emit_final_signal(
+                            symbol,
+                            clean_bar["time"],
+                            clean_bar["close"],
+                            1,
                             sig_closed
-                            and sig_closed["direction"]
-                            == candidate_alert["direction"]
                         ):
-                            candidate_alert["final_verified"] = True
+                            active_trade["entry_price"] = price
 
-                            if emit_final_signal(
-                                symbol,
-                                clean_bar["time"],
-                                clean_bar["close"],
-                                1,
-                                sig_closed
-                            ):
-                                active_trade["entry_price"] = price
+                    else:
+                        log(
+                            f"{symbol}: Not confirmed at close "
+                            f"({diag_closed})."
+                        )
 
-                        else:
-                            log(
-                                f"{symbol}: Not confirmed at close "
-                                f"({diag_closed})."
-                            )
+                        send_cancelled_pair_alert(
+                            symbol,
+                            candidate_alert["direction"]
+                        )
 
-                            cancel_selected_candidate(
-                                "not_confirmed_at_close"
-                            )
-
-                # Netwaye done evalyasyon ansyen bouji a.
-                prepare_candidates.pop(clean_bar["time"], None)
-                prepare_evaluated.pop(clean_bar["time"], None)
+                    candidate_alert = None
 
                 current_bars[symbol] = {
                     "time": bucket,
@@ -1744,12 +1587,13 @@ def run_live_stream(
             ) - feed_time
 
             # =================================================
-            # PREPARE SCANNER — RANMASE KANDIDA YO
+            # PREPARE — YON SÈL FWA POU CHAK PÈ / CHAK BOUJI
             # =================================================
+            prepare_key = (symbol, current["time"])
+
             if (
-                0.0 < seconds_left_in_bar <= PRE_ALERT_MAX
-                and candidate_alert is None
-                and current["time"] not in prepared_bars
+                PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX
+                and prepare_key not in prepare_sent_candles
             ):
                 if now - last_eval_by_sym.get(symbol, 0.0) >= 2.0:
                     last_eval_by_sym[symbol] = now
@@ -1771,139 +1615,57 @@ def run_live_stream(
                             next_candle_time=entry_ts
                         )
 
-                        # Evalyasyon kandida pou pè sa a.
                         if signal_data:
+                            entry_time_str = datetime.fromtimestamp(
+                                entry_ts,
+                                tz=USER_TZ
+                            ).strftime("%I:%M:%S %p")
+
+                            sec_left = max(
+                                1,
+                                int(round(seconds_left_in_bar))
+                            )
+
                             payout = payout_map.get(
                                 symbol,
                                 MIN_PAYOUT
                             )
 
-                            if (
-                                payout >= MIN_PAYOUT
-                                and signal_data["win_prob"] >= MIN_CONFIDENCE
-                                and signal_data["passed_rules"]
-                                >= MIN_STRATEGY_VOTES
-                            ):
-                                prepare_candidates.setdefault(
-                                    current["time"],
-                                    {}
-                                )[symbol] = {
-                                    "symbol": symbol,
-                                    "bar_time": current["time"],
-                                    "direction": signal_data["direction"],
-                                    "signal_data": signal_data,
-                                    "payout": payout,
-                                    "setup_score": setup_score_map.get(
-                                        symbol,
-                                        0.0
-                                    )
-                                }
+                            pre_ok = send_pre_signal_pair_alert(
+                                symbol,
+                                payout,
+                                entry_time_str,
+                                sec_left,
+                                signal_data["direction"],
+                                signal_data["rsi"]
+                            )
 
-                                log(
-                                    f"{symbol}: Candidate "
-                                    f"{signal_data['direction']} | "
-                                    f"{signal_data['passed_rules']}/4 | "
-                                    f"{signal_data['win_prob']}% | "
-                                    f"ADX={signal_data['adx']:.1f}"
-                                )
+                            # KOREKSYON:
+                            # Make PREPARE one-time only after successful delivery.
+                            if pre_ok:
+                                prepare_sent_candles.add(prepare_key)
 
-                        else:
-                            # Si setup la disparèt, retire ansyen kandida pè sa a.
-                            prepare_candidates.setdefault(
-                                current["time"],
-                                {}
-                            ).pop(symbol, None)
+                            candidate_alert = {
+                                "symbol": symbol,
+                                "bar_time": current["time"],
+                                "direction": signal_data["direction"],
+                                "ts": now,
+                                "pre_sent": pre_ok
+                            }
 
-                        # Make note that this pair was evaluated
-                        # during the final PREPARE selection window.
-                        if seconds_left_in_bar <= PRE_ALERT_MIN:
-                            prepare_evaluated.setdefault(
-                                current["time"],
-                                set()
-                            ).add(symbol)
+                            log(
+                                f"{symbol}: PREPARE "
+                                f"{signal_data['direction']} "
+                                f"({signal_data['win_prob']}%) -> {diag}"
+                            )
 
             # =================================================
-            # CHWAZI YON SÈL PI BON PÈ
-            # Nou tann tout pè yo evalye si sa posib.
-            # Si tan an rive 3 segonn, nou chwazi pi bon
-            # kandida ki disponib la.
+            # FINAL CONFIRMATION — PARAMÈT ORIJINAL YO
             # =================================================
             if (
-                candidate_alert is None
-                and current["time"] not in prepared_bars
-                and 0.0 < seconds_left_in_bar <= PRE_ALERT_MIN
-            ):
-                evaluated = prepare_evaluated.get(
-                    current["time"],
-                    set()
-                )
-
-                all_pairs_checked = all(
-                    sym in evaluated
-                    for sym in symbols
-                )
-
-                selection_deadline_reached = (
-                    seconds_left_in_bar <= CONFIRM_WINDOW_MAX
-                )
-
-                if all_pairs_checked or selection_deadline_reached:
-                    select_best_candidate(
-                        current["time"],
-                        seconds_left_in_bar
-                    )
-
-            # =================================================
-            # RETRY PREPARE — MENM PÈ CHWAZI A SÈLMAN
-            # =================================================
-            if (
-                candidate_alert is not None
-                and candidate_alert["symbol"] == symbol
-                and candidate_alert["bar_time"] == current["time"]
-                and not candidate_alert.get("pre_sent")
-                and seconds_left_in_bar > CONFIRM_WINDOW_MAX
-            ):
-                if now - candidate_alert["ts"] >= 1.5:
-                    entry_ts = compute_utc5_entry_timestamp(
-                        current["time"]
-                    )
-
-                    entry_time_str = datetime.fromtimestamp(
-                        entry_ts,
-                        tz=USER_TZ
-                    ).strftime("%I:%M:%S %p")
-
-                    retry_ok = send_pre_signal_pair_alert(
-                        symbol,
-                        candidate_alert["payout"],
-                        entry_time_str,
-                        max(1, int(round(seconds_left_in_bar))),
-                        candidate_alert["direction"],
-                        candidate_alert["signal_data"]["rsi"]
-                    )
-
-                    candidate_alert["ts"] = now
-
-                    if retry_ok:
-                        candidate_alert["pre_sent"] = True
-                        prepare_sent_candles.add(
-                            ("BEST", current["time"])
-                        )
-
-            # =================================================
-            # FINAL CONFIRMATION — PÈ CHWAZI A SÈLMAN
-            # =================================================
-            is_selected_pair = (
-                candidate_alert is not None
-                and candidate_alert["symbol"] == symbol
-                and candidate_alert["bar_time"] == current["time"]
-            )
-
-            if (
-                is_selected_pair
-                and CONFIRM_WINDOW_MIN <= seconds_left_in_bar
+                CONFIRM_WINDOW_MIN <= seconds_left_in_bar
                 <= CONFIRM_WINDOW_MAX
-                and not candidate_alert.get("final_verified")
+                and not current.get("final_verified")
             ):
                 window = build_live_window(
                     symbol,
@@ -1922,24 +1684,8 @@ def run_live_stream(
                         next_candle_time=entry_ts
                     )
 
-                    # Direksyon an dwe rete menm jan ak PREPARE la.
-                    if (
-                        signal_data
-                        and signal_data["direction"]
-                        == candidate_alert["direction"]
-                        and signal_data["passed_rules"]
-                        >= MIN_STRATEGY_VOTES
-                        and signal_data["win_prob"]
-                        >= MIN_CONFIDENCE
-                    ):
-                        candidate_alert["final_verified"] = True
-
-                        log(
-                            f"{symbol}: FINAL CONFIRMED "
-                            f"{signal_data['direction']} "
-                            f"({signal_data['passed_rules']}/4, "
-                            f"{signal_data['win_prob']}%)."
-                        )
+                    if signal_data:
+                        current["final_verified"] = True
 
                         emit_final_signal(
                             symbol,
@@ -1950,16 +1696,18 @@ def run_live_stream(
                         )
 
                     elif seconds_left_in_bar <= 1.0:
-                        candidate_alert["final_verified"] = True
+                        current["final_verified"] = True
 
-                        log(
-                            f"{symbol}: FINAL REJECTED "
-                            f"({diag})."
-                        )
+                        if (
+                            candidate_alert is not None
+                            and candidate_alert["symbol"] == symbol
+                        ):
+                            send_cancelled_pair_alert(
+                                symbol,
+                                candidate_alert["direction"]
+                            )
 
-                        cancel_selected_candidate(
-                            "final_confirmation_failed"
-                        )
+                            candidate_alert = None
 
     finally:
         response.close()
