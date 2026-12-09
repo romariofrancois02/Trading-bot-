@@ -71,6 +71,7 @@ logging.basicConfig(
 _thread_local = threading.local()
 
 sent_candles = {}
+sent_prepare_keys = set()
 pair_cooldown = {}
 last_scan_time = time.time()
 
@@ -99,7 +100,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro/15.0",
+            "User-Agent": "RomarioPro/16.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -131,8 +132,9 @@ def is_pair_allowed(pair, payout=MIN_PAYOUT):
     return True
 
 
-def compute_utc5_entry_timestamp(bar_time):
-    return int(bar_time) + TIMEFRAME
+def compute_next_minute_timestamp(now_ts):
+    now_int = int(now_ts)
+    return ((now_int // TIMEFRAME) + 1) * TIMEFRAME
 
 
 def should_rescan_pairs(has_recent_signal=False):
@@ -771,30 +773,19 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     active_trade = None
     event_name = ""
 
-    def emit_final_signal(sym, bar_time, quote_price, sec_left, signal_data):
+    def emit_final_signal(sym, now_ts, quote_price, sec_left, signal_data):
         nonlocal signals_sent, active_trade, candidate_alert
         payout = payout_map.get(sym, MIN_PAYOUT)
         if payout < MIN_PAYOUT or signal_data["win_prob"] < MIN_CONFIDENCE:
             return False
 
-        entry_ts = compute_utc5_entry_timestamp(bar_time)
+        entry_ts = compute_next_minute_timestamp(now_ts)
         entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
 
         allowed, reason = can_send_signal(sym, entry_ts, commit=True)
         if not allowed:
             log(f"{sym}: Blocked ({reason}) for {entry_time_str}.")
             return False
-
-        if candidate_alert is None or candidate_alert.get("symbol") != sym or not candidate_alert.get("pre_sent"):
-            send_pre_signal_pair_alert(
-                sym,
-                payout,
-                entry_time_str,
-                max(1, int(round(sec_left))),
-                signal_data["direction"],
-                signal_data["rsi"]
-            )
-            time.sleep(0.25)
 
         msg = format_signal_message(
             sym,
@@ -822,7 +813,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
     try:
         for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
-            now = datetime.now(USER_TZ).timestamp()
+            now_dt = datetime.now(USER_TZ)
+            now = now_dt.timestamp()
 
             if active_trade is not None:
                 if active_trade["entry_price"] is None and now >= active_trade["entry_time"] + 2.0 and active_trade["last_price"] is not None:
@@ -879,7 +871,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             try:
                 price = float(data["price"])
-                feed_time = normalize_ts(data["time"])
+                raw_feed_ts = normalize_ts(data["time"])
             except (KeyError, TypeError, ValueError):
                 continue
 
@@ -888,14 +880,15 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if active_trade is not None:
                 if symbol == active_trade["symbol"]:
                     active_trade["last_price"] = price
-                    if active_trade["entry_price"] is None and feed_time >= active_trade["entry_time"]:
+                    if active_trade["entry_price"] is None and now >= active_trade["entry_time"]:
                         active_trade["entry_price"] = price
-                if feed_time >= active_trade["expiry_time"] or now >= active_trade["expiry_time"] + 2.0:
+                if now >= active_trade["expiry_time"] + 2.0:
                     finalize_pending_trade(active_trade, last_prices)
                     return "stop"
                 continue
 
-            bucket = (feed_time // TIMEFRAME) * TIMEFRAME
+            # Sèvi ak lè reyèl sistèm lan pou bucket 1 minit lan pou pa gen dekale lè
+            bucket = (int(now) // TIMEFRAME) * TIMEFRAME
 
             if symbol not in current_bars:
                 hist = histories.get(symbol, [])
@@ -931,14 +924,14 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
                 if candidate_alert is not None and candidate_alert["symbol"] == symbol and candidate_alert["bar_time"] == clean_bar["time"]:
                     closed_window = histories[symbol][-CANDLE_LIMIT:]
-                    next_candle_ts = compute_utc5_entry_timestamp(clean_bar["time"])
+                    next_candle_ts = compute_next_minute_timestamp(now)
                     sig_closed, diag_closed = evaluate_candles(
                         closed_window,
                         symbol=symbol,
                         next_candle_time=next_candle_ts
                     )
                     if sig_closed:
-                        if emit_final_signal(symbol, clean_bar["time"], clean_bar["close"], 1, sig_closed):
+                        if emit_final_signal(symbol, now, clean_bar["close"], 1, sig_closed):
                             active_trade["entry_price"] = price
                     else:
                         log(f"{symbol}: Not confirmed at close ({diag_closed}).")
@@ -954,19 +947,22 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 current["low"] = min(current["low"], price)
                 current["close"] = price
 
-            seconds_left_in_bar = (current["time"] + TIMEFRAME) - feed_time
+            seconds_left_in_bar = (current["time"] + TIMEFRAME) - now
 
-            if PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
-                if now - last_eval_by_sym.get(symbol, 0.0) >= 2.0:
+            # Voye PREPARE yon sèl fwa pa (symbol, bar_time) nan dènye 6s–20s
+            prep_key = (symbol, current["time"])
+            if candidate_alert is None and prep_key not in sent_prepare_keys and PRE_ALERT_MIN <= seconds_left_in_bar <= PRE_ALERT_MAX:
+                if now - last_eval_by_sym.get(symbol, 0.0) >= 3.0:
                     last_eval_by_sym[symbol] = now
                     window = build_live_window(symbol, histories, current)
                     if len(window) >= MIN_CANDLES:
-                        entry_ts = compute_utc5_entry_timestamp(current["time"])
+                        entry_ts = compute_next_minute_timestamp(now)
                         signal_data, diag = evaluate_candles(window, symbol=symbol, next_candle_time=entry_ts)
                         if signal_data:
                             entry_time_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
                             sec_left = max(1, int(round(seconds_left_in_bar)))
                             payout = payout_map.get(symbol, MIN_PAYOUT)
+                            sent_prepare_keys.add(prep_key)
                             pre_ok = send_pre_signal_pair_alert(
                                 symbol,
                                 payout,
@@ -987,11 +983,11 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if CONFIRM_WINDOW_MIN <= seconds_left_in_bar <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
                 window = build_live_window(symbol, histories, current)
                 if len(window) >= MIN_CANDLES:
-                    entry_ts = compute_utc5_entry_timestamp(current["time"])
+                    entry_ts = compute_next_minute_timestamp(now)
                     signal_data, diag = evaluate_candles(window, symbol=symbol, next_candle_time=entry_ts)
                     if signal_data:
                         current["final_verified"] = True
-                        emit_final_signal(symbol, current["time"], price, seconds_left_in_bar, signal_data)
+                        emit_final_signal(symbol, now, price, seconds_left_in_bar, signal_data)
                     elif seconds_left_in_bar <= 1.0:
                         current["final_verified"] = True
                         if candidate_alert is not None and candidate_alert["symbol"] == symbol:
