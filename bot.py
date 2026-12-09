@@ -701,6 +701,31 @@ def download_all_histories(eligible):
     return histories, ranked
 
 
+def download_histories_with_retry(eligible, deadline):
+    """Re-eseye telechaje istwa bouji yo si OTCharts bay 502/503/504."""
+    attempt = 0
+    wait_steps = (5, 10, 15, 20, 25)
+    while time.time() < deadline:
+        attempt += 1
+        histories, ranked = download_all_histories(eligible)
+        if ranked:
+            if attempt > 1:
+                log(f"Candle history recovered after {attempt} attempt(s).")
+            return histories, ranked
+
+        remaining = deadline - time.time()
+        if remaining <= 3:
+            break
+        wait = min(wait_steps[min(attempt - 1, len(wait_steps) - 1)], remaining - 1)
+        log(
+            f"No usable candle history yet; OTCharts may be unavailable. "
+            f"Retrying full history scan in {wait:.0f}s (attempt {attempt})."
+        )
+        time.sleep(wait)
+
+    return {}, []
+
+
 def refresh_ranked_pairs(eligible, histories):
     ranked = []
     for item in eligible:
@@ -1007,9 +1032,9 @@ def main():
         log(f"No open OTC pairs with payout >= {MIN_PAYOUT:.0f}%.")
         sys.exit(0)
 
-    histories, ranked = download_all_histories(eligible)
+    histories, ranked = download_histories_with_retry(eligible, deadline)
     if not ranked:
-        log("No usable closed candle history.")
+        log("No usable closed candle history after retries; no signal was sent.")
         sys.exit(0)
 
     current_bars = {}
