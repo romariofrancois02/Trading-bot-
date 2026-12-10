@@ -24,13 +24,37 @@ MIN_STRATEGY_VOTES = 3          # Egzije 3/4 oswa 4/4 estrateji ansanm
 
 PRE_ALERT_MAX = 20.0            # Voye PREPARE nan dènye 6s–20s bouji a
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 1.0        # Verifikasyon final nan dènye 0s–3s
+CONFIRM_WINDOW_MAX = 3.0        # Verifikasyon final nan dènye 0s–3s
 CONFIRM_WINDOW_MIN = 0.0
 
 MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 360
 MAX_STREAM_PAIRS = 5
 RESCAN_INTERVAL = 90            # Rafrechi pè yo chak 90s pou pa kole
+
+# Sèlman gwo pè deviz (major FX pairs) + kèk gwo aksyon ki solid
+MAJOR_FX_PAIRS = {
+    "EURUSD",
+    "GBPUSD",
+    "USDJPY",
+    "AUDUSD",
+    "USDCAD",
+    "USDCHF",
+    "EURGBP",
+    "EURJPY",
+    "GBPJPY",
+}
+
+ALLOW_GOOD_STOCKS = True
+GOOD_STOCKS = {
+    "AAPL",
+    "MSFT",
+    "NVDA",
+    "AMZN",
+    "META",
+    "GOOGL",
+    "TSLA",
+}
 
 EMA_FAST_PERIOD = 20
 EMA_PERIOD = 50
@@ -106,6 +130,45 @@ def get_session():
     return _thread_local.session
 
 
+def strip_venue_suffix(symbol):
+    up = symbol.strip().upper()
+    for suffix in ("_OTC", "-OTC", "OTC"):
+        if up.endswith(suffix):
+            up = up[:-len(suffix)]
+            break
+    return up.strip()
+
+
+def extract_fx_core(symbol):
+    up = strip_venue_suffix(symbol)
+    if "#" in up or "-" in up:
+        return ""
+    core = up.replace("/", "").replace("_", "").strip()
+    if len(core) == 6 and core.isalpha():
+        return core
+    return ""
+
+
+def extract_stock_core(symbol):
+    if not ALLOW_GOOD_STOCKS:
+        return ""
+    up = strip_venue_suffix(symbol)
+    if "#" in up or "/" in up:
+        return ""
+    core = up.replace("-", "").replace("_", "").strip()
+    if core.isalpha() and 1 <= len(core) <= 5:
+        return core
+    return ""
+
+
+def is_allowed_instrument(symbol):
+    if extract_fx_core(symbol) in MAJOR_FX_PAIRS:
+        return True
+    if extract_stock_core(symbol) in GOOD_STOCKS:
+        return True
+    return False
+
+
 def format_price(value):
     return f"{float(value):.8f}".rstrip("0").rstrip(".")
 
@@ -125,6 +188,8 @@ def format_display_pair(symbol):
 
 
 def is_pair_allowed(pair, payout=MIN_PAYOUT):
+    if not is_allowed_instrument(pair):
+        return False
     if payout < MIN_PAYOUT:
         return False
     if pair in pair_cooldown and time.time() < pair_cooldown[pair]:
@@ -705,7 +770,7 @@ def get_candles(symbol):
 
 def download_all_histories(eligible):
     histories, ranked = {}, []
-    log(f"Scanning {len(eligible)} OTC pairs (payout >= {MIN_PAYOUT:.0f}%, votes >= {MIN_STRATEGY_VOTES}/4, conf >= {MIN_CONFIDENCE}%)...")
+    log(f"Scanning {len(eligible)} Major FX & Good Stock pairs (payout >= {MIN_PAYOUT:.0f}%, votes >= {MIN_STRATEGY_VOTES}/4, conf >= {MIN_CONFIDENCE}%)...")
 
     def fetch_and_score(item):
         candles = get_candles(item["symbol"])
@@ -1050,7 +1115,7 @@ def main():
         sys.exit(0)
 
     if not eligible:
-        log(f"No pairs >= {MIN_PAYOUT:.0f}% payout open right now.")
+        log(f"No allowed pairs >= {MIN_PAYOUT:.0f}% payout open right now.")
         sys.exit(0)
 
     histories, ranked = download_all_histories(eligible)
