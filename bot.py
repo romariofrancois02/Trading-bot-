@@ -45,7 +45,7 @@ SR_MARGIN_RATIO = 0.15          # Maj sekirite 15%
 MAX_PULLBACK_BODY_MULT = 2.0    # Kò bouji a pa dwe > 2x mwayèn 5 dènye bouji yo
 DOJI_BODY_RATIO = 0.25          # Règ 1: Blokaj Doji / bouji twò piti
 EMA_TOUCH_BUFFER_RATIO = 0.15   # Règ 2: Distans minimòm ak liy EMA 50
-PAIR_COOLDOWN_SECONDS = 180     # Règ 3: Tann omwen 3 minit (180s) sou menm pè a
+PAIR_COOLDOWN_SECONDS = 90     # Règ 3: Tann omwen 1.30 minit (90s) sou menm pè a
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 60
