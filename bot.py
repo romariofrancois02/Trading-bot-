@@ -10,10 +10,10 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — OTC M1 / EXPIRATION 60s
-# Estrateji (8): Auto Chart + Levels+ + POC 30 + POC 120
+# Estrateji (9): Auto Chart + Levels+ + POC 30 + POC 120
 #                + EMA 9/VWAP Pullback + VWAP Trend + RSI 14
-#                + Wick Rejection
-# Omwen 5/8 estrateji dwe dakò pou voye CALL oswa PUT.
+#                + Wick Rejection + Candle Body Momentum
+# Omwen 6/9 estrateji dwe dakò pou voye CALL oswa PUT.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -30,9 +30,9 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy settings (8 total strategies -> at least 5 must pass)
-TOTAL_STRATEGIES = 8
-MIN_STRATEGIES_PASS = 5
+# Strategy settings (9 total strategies -> at least 6 must pass)
+TOTAL_STRATEGIES = 9
+MIN_STRATEGIES_PASS = 6
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -58,6 +58,9 @@ RSI_PUT_MAX = 55.0
 # Wick rejection settings (8th strategy)
 WICK_MIN_RATIO = 0.35
 OPPOSITE_WICK_MAX_RATIO = 0.25
+
+# Candle body momentum settings (9th strategy)
+MIN_BODY_TO_RANGE_RATIO = 0.45
 
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
@@ -115,7 +118,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-8Strategy/1.0",
+            "User-Agent": "RomarioPro-9Strategy/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -590,11 +593,30 @@ def wick_rejection_signal(candles):
     upper_ratio = upper_wick / rng
     lower_ratio = lower_wick / rng
 
-    # Bullish rejection: strong lower wick + small upper wick + green close
     if last["close"] > last["open"] and lower_ratio >= WICK_MIN_RATIO and upper_ratio <= OPPOSITE_WICK_MAX_RATIO:
         return "CALL"
-    # Bearish rejection: strong upper wick + small lower wick + red close
     if last["close"] < last["open"] and upper_ratio >= WICK_MIN_RATIO and lower_ratio <= OPPOSITE_WICK_MAX_RATIO:
+        return "PUT"
+    return None
+
+
+# =====================================================
+# STRATEGY 9 — CANDLE BODY MOMENTUM (solid directional body)
+# =====================================================
+def candle_body_momentum_signal(candles):
+    if len(candles) < 2:
+        return None
+    last = candles[-1]
+    rng = last["high"] - last["low"]
+    if rng <= 0:
+        return None
+    body = abs(last["close"] - last["open"])
+    body_ratio = body / rng
+    if body_ratio < MIN_BODY_TO_RANGE_RATIO:
+        return None
+    if last["close"] > last["open"]:
+        return "CALL"
+    if last["close"] < last["open"]:
         return "PUT"
     return None
 
@@ -616,6 +638,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         "VWAP_TREND": vwap_trend_signal(candles),
         "RSI_14": rsi14_signal(candles),
         "WICK_REJ": wick_rejection_signal(candles),
+        "BODY_MOM": candle_body_momentum_signal(candles),
     }
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
@@ -653,8 +676,9 @@ def score_setup_quality(candles):
         vwap_trend_signal(candles),
         rsi14_signal(candles),
         wick_rejection_signal(candles),
+        candle_body_momentum_signal(candles),
     ]
-    return round(16.0 + 10.5 * sum(v is not None for v in votes), 2)
+    return round(16.0 + 9.3 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
