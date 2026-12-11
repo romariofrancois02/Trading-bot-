@@ -10,12 +10,10 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — OTC M1 / EXPIRATION 60s
-# Estrateji (10): Auto Chart + Levels+ + POC 30 + POC 120
-#                 + EMA 9/VWAP Pullback + VWAP Trend + RSI 14
-#                 + Wick Rejection + Candle Body Momentum
-#                 + Zone Reversal Guard
-# Minimum 7/10 estrateji + Konfidans >= 86%
-# Toujou chache pi bon siyal la + voye PREPARE.
+# Estrateji (8): Auto Chart + Levels+ + POC 30 + POC 120
+#                + EMA 9/VWAP Pullback + VWAP Trend + RSI 14
+#                + Wick Rejection
+# Omwen 5/8 estrateji dwe dakò pou voye CALL oswa PUT.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -32,13 +30,9 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy & confidence settings (10 strategies -> min 7/10 & >= 86% confidence)
-TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 7
-PREPARE_MIN_STRATEGIES = 6
-MIN_CONFIDENCE = 86.0
-PREPARE_MIN_CONFIDENCE = 78.0
-
+# Strategy settings (8 total strategies -> at least 5 must pass)
+TOTAL_STRATEGIES = 8
+MIN_STRATEGIES_PASS = 5
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -65,17 +59,10 @@ RSI_PUT_MAX = 55.0
 WICK_MIN_RATIO = 0.35
 OPPOSITE_WICK_MAX_RATIO = 0.25
 
-# Candle body momentum settings (9th strategy)
-MIN_BODY_TO_RANGE_RATIO = 0.45
-
-# Zone reversal guard settings (10th strategy)
-ZONE_LOOKBACK = 20
-ZONE_TOLERANCE = 0.0020
-
 # Pre-alert / confirmation timing
-PRE_ALERT_MAX = 35.0
-PRE_ALERT_MIN = 5.0
-CONFIRM_WINDOW_MAX = 2.0
+PRE_ALERT_MAX = 20.0
+PRE_ALERT_MIN = 6.0
+CONFIRM_WINDOW_MAX = 1.5
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
@@ -100,7 +87,6 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 _thread_local = threading.local()
 sent_candles = {}
-sent_pre_alerts = {}
 pair_cooldown = {}
 last_scan_time = time.time()
 
@@ -129,7 +115,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-10Strategy-86Conf/1.0",
+            "User-Agent": "RomarioPro-8Strategy/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -174,15 +160,6 @@ def can_send_signal(pair, entry_time, commit=False):
     if commit:
         sent_candles[pair] = entry_time
     return True, "ok"
-
-
-def can_send_pre_alert(pair, bar_time, commit=False):
-    key = (pair, int(bar_time))
-    if sent_pre_alerts.get(key):
-        return False
-    if commit:
-        sent_pre_alerts[key] = True
-    return True
 
 
 def register_loss(pair):
@@ -256,10 +233,9 @@ def send_telegram_fn(message):
     return False
 
 
-def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction, confidence):
+def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"📈 Konfidans: {confidence:.1f}%\n"
         f"⏳ Siyal final ap tann konfimasyon. Antre prevwa: {entry_time_str} UTC-5"
         f" | {int(max(1, sec_left))}s rete"
     )
@@ -281,7 +257,6 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-        f"📈 Konfidans: {signal_data['confidence']:.1f}% (Min: {MIN_CONFIDENCE:.0f}%)\n"
         f"📊 Estrateji dakò: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
         f"🧭 {vote_text}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
@@ -353,6 +328,7 @@ def levels_plus_signal(candles):
 
 # =====================================================
 # STRATEGIES 3 & 4 — POC 30 / POC 120
+# POC is approximate: candles API volume may be absent.
 # =====================================================
 def calculate_poc(candles, period):
     if len(candles) < period:
@@ -555,7 +531,7 @@ def vwap_trend_signal(candles):
 
 
 # =====================================================
-# STRATEGY 7 — RSI 14
+# STRATEGY 7 — RSI 14 (momentum & overbought/oversold filter)
 # =====================================================
 def compute_rsi_series(closes, period=RSI_PERIOD):
     if not closes or len(closes) <= period:
@@ -600,7 +576,7 @@ def rsi14_signal(candles):
 
 
 # =====================================================
-# STRATEGY 8 — WICK REJECTION
+# STRATEGY 8 — WICK REJECTION (prevents late-candle reversals)
 # =====================================================
 def wick_rejection_signal(candles):
     if len(candles) < 2:
@@ -614,117 +590,23 @@ def wick_rejection_signal(candles):
     upper_ratio = upper_wick / rng
     lower_ratio = lower_wick / rng
 
+    # Bullish rejection: strong lower wick + small upper wick + green close
     if last["close"] > last["open"] and lower_ratio >= WICK_MIN_RATIO and upper_ratio <= OPPOSITE_WICK_MAX_RATIO:
         return "CALL"
+    # Bearish rejection: strong upper wick + small lower wick + red close
     if last["close"] < last["open"] and upper_ratio >= WICK_MIN_RATIO and lower_ratio <= OPPOSITE_WICK_MAX_RATIO:
         return "PUT"
     return None
 
 
-# =====================================================
-# STRATEGY 9 — CANDLE BODY MOMENTUM
-# =====================================================
-def candle_body_momentum_signal(candles):
-    if len(candles) < 2:
-        return None
-    last = candles[-1]
-    rng = last["high"] - last["low"]
-    if rng <= 0:
-        return None
-    body = abs(last["close"] - last["open"])
-    body_ratio = body / rng
-    if body_ratio < MIN_BODY_TO_RANGE_RATIO:
-        return None
-    if last["close"] > last["open"]:
-        return "CALL"
-    if last["close"] < last["open"]:
-        return "PUT"
-    return None
-
-
-# =====================================================
-# STRATEGY 10 — ZONE REVERSAL GUARD
-# =====================================================
-def zone_reversal_guard_signal(candles):
-    if len(candles) < ZONE_LOOKBACK + 2:
-        return None
-    zone_bars = candles[-(ZONE_LOOKBACK + 1):-1]
-    prev, last = candles[-2], candles[-1]
-    zone_low = min(c["low"] for c in zone_bars)
-    zone_high = max(c["high"] for c in zone_bars)
-
-    support_bounces = sum(
-        1 for c in zone_bars
-        if c["low"] <= zone_low * (1.0 + ZONE_TOLERANCE)
-        and (c["close"] > c["open"] or (c["high"] - c["low"] > 0 and (min(c["open"], c["close"]) - c["low"]) / (c["high"] - c["low"]) >= 0.30))
-    )
-    resistance_rejections = sum(
-        1 for c in zone_bars
-        if c["high"] >= zone_high * (1.0 - ZONE_TOLERANCE)
-        and (c["close"] < c["open"] or (c["high"] - c["low"] > 0 and (c["high"] - max(c["open"], c["close"])) / (c["high"] - c["low"]) >= 0.30))
-    )
-
-    if (
-        last["close"] > last["open"]
-        and last["low"] <= zone_low * (1.0 + ZONE_TOLERANCE * 1.5)
-        and support_bounces >= 2
-        and not (prev["close"] < prev["open"] and last["close"] < prev["low"])
-    ):
-        return "CALL"
-
-    if (
-        last["close"] < last["open"]
-        and last["high"] >= zone_high * (1.0 - ZONE_TOLERANCE * 1.5)
-        and resistance_rejections >= 2
-        and not (prev["close"] > prev["open"] and last["close"] > prev["high"])
-    ):
-        return "PUT"
-
-    return None
-
-
-def compute_confidence(candles, direction, passed, votes):
-    """Calculates a 0-100 confidence score based on vote agreement + candle structure."""
-    vote_ratio = passed / float(TOTAL_STRATEGIES)
-    base_conf = vote_ratio * 100.0
-
-    last = candles[-1]
-    rng = max(1e-12, last["high"] - last["low"])
-    body = abs(last["close"] - last["open"])
-    body_strength = min(1.0, body / rng)
-
-    bonus = 0.0
-    if direction == "CALL" and last["close"] > last["open"]:
-        bonus += 3.5 * body_strength
-        if votes.get("EMA9_VWAP") == "CALL" and votes.get("VWAP_TREND") == "CALL":
-            bonus += 2.5
-        if votes.get("ZONE_GUARD") == "CALL" or votes.get("LEVELS_PLUS") == "CALL":
-            bonus += 2.0
-    elif direction == "PUT" and last["close"] < last["open"]:
-        bonus += 3.5 * body_strength
-        if votes.get("EMA9_VWAP") == "PUT" and votes.get("VWAP_TREND") == "PUT":
-            bonus += 2.5
-        if votes.get("ZONE_GUARD") == "PUT" or votes.get("LEVELS_PLUS") == "PUT":
-            bonus += 2.0
-
-    # Penalty if against last candle direction
-    if direction == "CALL" and last["close"] < last["open"]:
-        bonus -= 8.0
-    elif direction == "PUT" and last["close"] > last["open"]:
-        bonus -= 8.0
-
-    return round(max(0.0, min(100.0, base_conf + bonus)), 1)
-
-
-def evaluate_best_setup(candles, symbol=None, next_candle_time=None, for_prepare=False):
-    """Evaluates all 10 strategies and returns the highest-confidence setup."""
+def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
+    """Kept same function name so the existing streaming code can call it."""
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
     if symbol and next_candle_time is not None:
         allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
         if not allowed:
             return None, reason
-
     votes = {
         "AUTO_CHART": auto_chart_signal(candles),
         "LEVELS_PLUS": levels_plus_signal(candles),
@@ -734,54 +616,34 @@ def evaluate_best_setup(candles, symbol=None, next_candle_time=None, for_prepare
         "VWAP_TREND": vwap_trend_signal(candles),
         "RSI_14": rsi14_signal(candles),
         "WICK_REJ": wick_rejection_signal(candles),
-        "BODY_MOM": candle_body_momentum_signal(candles),
-        "ZONE_GUARD": zone_reversal_guard_signal(candles),
     }
-
-    candidates = []
-    for direction in ("CALL", "PUT"):
-        passed = sum(v == direction for v in votes.values())
-        opp = sum(v == ("PUT" if direction == "CALL" else "CALL") for v in votes.values())
-        if passed <= opp:
-            continue
-        conf = compute_confidence(candles, direction, passed, votes)
-        min_pass_req = PREPARE_MIN_STRATEGIES if for_prepare else MIN_STRATEGIES_PASS
-        min_conf_req = PREPARE_MIN_CONFIDENCE if for_prepare else MIN_CONFIDENCE
-        if passed >= min_pass_req and conf >= min_conf_req:
-            candidates.append((conf, passed, direction))
-
-    if not candidates:
-        call_v = sum(v == "CALL" for v in votes.values())
-        put_v = sum(v == "PUT" for v in votes.values())
-        return None, f"NO_SETUP | CALL={call_v} PUT={put_v} | {votes}"
-
-    # Pick the best signal by highest confidence, then most votes
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    best_conf, best_passed, best_dir = candidates[0]
+    call_votes = sum(v == "CALL" for v in votes.values())
+    put_votes = sum(v == "PUT" for v in votes.values())
+    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
+        direction, passed = "CALL", call_votes
+    elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
+        direction, passed = "PUT", put_votes
+    else:
+        return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
     last = candles[-1]
     return {
-        "direction": best_dir,
-        "confidence": best_conf,
-        "win_prob": int(round(best_conf)),
-        "passed_rules": best_passed,
+        "direction": direction,
+        "win_prob": int(passed / TOTAL_STRATEGIES * 100),  # agreement score, NOT win probability
+        "passed_rules": passed,
         "total_rules": TOTAL_STRATEGIES,
         "ref_quote": last["close"],
         "candle_time": last["time"],
         "votes": votes
-    }, f"BEST_{best_dir} | conf={best_conf:.1f}% | votes={best_passed}/{TOTAL_STRATEGIES}"
-
-
-def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
-    """Kept same function name for compatibility."""
-    return evaluate_best_setup(candles, symbol, next_candle_time, for_prepare=False)
+    }, f"VALID_{direction} | votes={passed}/{TOTAL_STRATEGIES} | {votes}"
 
 
 def score_setup_quality(candles):
     if len(candles) < MIN_CANDLES:
         return 0.0
-    best, _ = evaluate_best_setup(candles, for_prepare=True)
-    if best:
-        return round(100.0 + best["confidence"], 2)
+    signal, _ = evaluate_candles_pullback(candles)
+    if signal:
+        return 100.0
+    # Ranking only; not a win-rate estimate.
     votes = [
         auto_chart_signal(candles),
         levels_plus_signal(candles),
@@ -791,10 +653,8 @@ def score_setup_quality(candles):
         vwap_trend_signal(candles),
         rsi14_signal(candles),
         wick_rejection_signal(candles),
-        candle_body_momentum_signal(candles),
-        zone_reversal_guard_signal(candles),
     ]
-    return round(16.0 + 8.4 * sum(v is not None for v in votes), 2)
+    return round(16.0 + 10.5 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
@@ -914,8 +774,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
     def emit_final_signal(sym, bar_time, quote, sec_left, signal_data):
         nonlocal signals_sent, active_trade, locked_order
-        if signal_data["passed_rules"] < MIN_STRATEGIES_PASS or signal_data["confidence"] < MIN_CONFIDENCE:
-            return False
         payout = payout_map.get(sym, MIN_PAYOUT)
         entry_ts = compute_entry_timestamp(bar_time)
         allowed, reason = can_send_signal(sym, entry_ts, commit=False)
@@ -934,7 +792,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             "entry_price": None, "last_price": quote
         }
         locked_order = None
-        log(f"{sym}: FINAL {signal_data['direction']} conf={signal_data['confidence']:.1f}% {signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}")
+        log(f"{sym}: FINAL {signal_data['direction']} {signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}")
         return True
 
     log("Stream monitoring: " + ", ".join(symbols))
@@ -1014,7 +872,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 histories.setdefault(symbol, []).append(closed_bar)
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
                 if locked_order and locked_order["symbol"] == symbol and locked_order["bar_time"] == closed_bar["time"]:
-                    signal, diag = evaluate_best_setup(histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]), for_prepare=False)
+                    signal, diag = evaluate_candles_pullback(histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]))
                     if signal:
                         if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
                             active_trade["entry_price"] = price
@@ -1032,43 +890,22 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 current["close"] = price
 
             seconds_left = (current["time"] + TIMEFRAME) - feed_time
-
-            # Always scan all monitored pairs for the best setup during PREPARE window
             if locked_order is None and PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX:
                 if now - staged_at.get(symbol, 0) >= 2:
                     staged_at[symbol] = now
-                    best_prep = None
-                    best_sym = None
-                    best_cur = None
-                    for sym_item in monitored:
-                        s_code = sym_item["symbol"]
-                        c_bar = current_bars.get(s_code)
-                        if not c_bar:
-                            continue
-                        s_left = (c_bar["time"] + TIMEFRAME) - feed_time
-                        if not (PRE_ALERT_MIN <= s_left <= PRE_ALERT_MAX):
-                            continue
-                        win = build_live_window(s_code, histories, c_bar)
-                        cand, _ = evaluate_best_setup(win, s_code, compute_entry_timestamp(c_bar["time"]), for_prepare=True)
-                        if cand and (best_prep is None or (cand["confidence"], cand["passed_rules"]) > (best_prep["confidence"], best_prep["passed_rules"])):
-                            best_prep = cand
-                            best_sym = s_code
-                            best_cur = c_bar
-                    if best_prep and best_sym and best_cur and can_send_pre_alert(best_sym, best_cur["time"], commit=False):
-                        can_send_pre_alert(best_sym, best_cur["time"], commit=True)
-                        locked_order = {"symbol": best_sym, "bar_time": best_cur["time"], "direction": best_prep["direction"]}
-                        entry_str = datetime.fromtimestamp(compute_entry_timestamp(best_cur["time"]), tz=USER_TZ).strftime("%I:%M:%S %p")
-                        payout = payout_map.get(best_sym, MIN_PAYOUT)
-                        s_left_best = max(1.0, (best_cur["time"] + TIMEFRAME) - feed_time)
-                        log(f"PREPARE {best_sym}: {best_prep['direction']} conf={best_prep['confidence']:.1f}% ({best_prep['passed_rules']}/{TOTAL_STRATEGIES})")
-                        send_pre_signal_pair_alert(best_sym, payout, entry_str, s_left_best, best_prep["direction"], best_prep["confidence"])
-
+                    window = build_live_window(symbol, histories, current)
+                    signal, diag = evaluate_candles_pullback(window, symbol, compute_entry_timestamp(current["time"]))
+                    log(f"{symbol} ({int(seconds_left)}s): {diag}")
+                    if signal:
+                        entry_str = datetime.fromtimestamp(compute_entry_timestamp(current["time"]), tz=USER_TZ).strftime("%I:%M:%S %p")
+                        payout = payout_map.get(symbol, MIN_PAYOUT)
+                        locked_order = {"symbol": symbol, "bar_time": current["time"], "direction": signal["direction"]}
+                        send_pre_signal_pair_alert(symbol, payout, entry_str, seconds_left, signal["direction"])
             if locked_order and symbol != locked_order["symbol"]:
                 continue
-
             if CONFIRM_WINDOW_MIN <= seconds_left <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
                 window = build_live_window(symbol, histories, current)
-                signal, diag = evaluate_best_setup(window, symbol, compute_entry_timestamp(current["time"]), for_prepare=False)
+                signal, diag = evaluate_candles_pullback(window, symbol, compute_entry_timestamp(current["time"]))
                 if signal:
                     current["final_verified"] = True
                     emit_final_signal(symbol, current["time"], price, seconds_left, signal)
@@ -1098,7 +935,7 @@ def fetch_eligible_with_retry(deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | {TOTAL_STRATEGIES} strats (min {MIN_STRATEGIES_PASS}) | min conf {MIN_CONFIDENCE:.0f}% | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | expiry 60s | {TOTAL_STRATEGIES} strategies (min {MIN_STRATEGIES_PASS}) | min payout {MIN_PAYOUT:.0f}%")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
         sys.exit(1)
