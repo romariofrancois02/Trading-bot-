@@ -10,9 +10,9 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — OTC M1 / EXPIRATION 60s
-# Estrateji (6): Auto Chart + Levels+ + POC 30 + POC 120
-#                + EMA 9/VWAP Pullback + VWAP Trend
-# Omwen 4/6 estrateji dwe dakò pou voye CALL oswa PUT.
+# Estrateji (7): Auto Chart + Levels+ + POC 30 + POC 120
+#                + EMA 9/VWAP Pullback + VWAP Trend + RSI 14
+# Omwen 4/7 estrateji dwe dakò pou voye CALL oswa PUT.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -29,8 +29,8 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy settings (6 total strategies -> at least 4 must pass)
-TOTAL_STRATEGIES = 6
+# Strategy settings (7 total strategies -> at least 4 must pass)
+TOTAL_STRATEGIES = 7
 MIN_STRATEGIES_PASS = 4
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -47,10 +47,17 @@ MAX_CROSSES_FLAT = 3
 FLAT_SPREAD_RATIO = 0.00035
 MAX_EXTENSION_RATIO = 0.0035
 
+# RSI 14 settings
+RSI_PERIOD = 14
+RSI_OVERBOUGHT_MAX = 72.0
+RSI_OVERSOLD_MIN = 28.0
+RSI_CALL_MIN = 45.0
+RSI_PUT_MAX = 55.0
+
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 2.0
+CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
@@ -103,7 +110,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-6Strategy/1.0",
+            "User-Agent": "RomarioPro-7Strategy/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -411,7 +418,6 @@ def align_ema_and_vwap(candles):
     vwap_raw = compute_vwap_series(candles, VWAP_LOOKBACK)
     if not ema_raw or not vwap_raw:
         return None
-    # Align tail lengths so ema_aligned[i] corresponds to candles[offset + i]
     n = min(len(ema_raw), len(vwap_raw))
     return candles[-n:], ema_raw[-n:], vwap_raw[-n:]
 
@@ -463,8 +469,6 @@ def ema9_vwap_pullback_signal(candles):
     recent_ema = ema_s[-(PULLBACK_LOOKBACK + 1):-1]
     recent_vwap = vwap_s[-(PULLBACK_LOOKBACK + 1):-1]
 
-    # CALL: EMA 9 > VWAP, pullback touches EMA 9 or enters zone between EMA 9 and VWAP
-    # without breaking below VWAP, and current candle closes green above EMA 9.
     if ema9 > vwap and last_bar["close"] > last_bar["open"] and last_bar["close"] > ema9:
         broke_vwap_down = any(
             b["low"] < v * (1.0 - LEVEL_TOUCH_TOLERANCE)
@@ -483,8 +487,6 @@ def ema9_vwap_pullback_signal(candles):
         if touched_zone_call and not broke_vwap_down:
             return "CALL"
 
-    # PUT: EMA 9 < VWAP, pullback touches EMA 9 or enters zone between EMA 9 and VWAP
-    # without breaking above VWAP, and current candle closes red below EMA 9.
     if ema9 < vwap and last_bar["close"] < last_bar["open"] and last_bar["close"] < ema9:
         broke_vwap_up = any(
             b["high"] > v * (1.0 + LEVEL_TOUCH_TOLERANCE)
@@ -525,6 +527,51 @@ def vwap_trend_signal(candles):
     return None
 
 
+# =====================================================
+# STRATEGY 7 — RSI 14 (momentum & overbought/oversold filter)
+# =====================================================
+def compute_rsi_series(closes, period=RSI_PERIOD):
+    if not closes or len(closes) <= period:
+        return []
+    gains = []
+    losses = []
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(0.0, diff))
+        losses.append(max(0.0, -diff))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+
+    def to_rsi(g, l):
+        if l == 0:
+            return 100.0 if g > 0 else 50.0
+        rs = g / l
+        return 100.0 - (100.0 / (1.0 + rs))
+
+    rsi_vals = [to_rsi(avg_gain, avg_loss)]
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        rsi_vals.append(to_rsi(avg_gain, avg_loss))
+    return rsi_vals
+
+
+def rsi14_signal(candles):
+    if len(candles) < RSI_PERIOD + 2:
+        return None
+    closes = [c["close"] for c in candles]
+    rsi_vals = compute_rsi_series(closes, RSI_PERIOD)
+    if len(rsi_vals) < 2:
+        return None
+    prev_rsi, curr_rsi = rsi_vals[-2], rsi_vals[-1]
+    last = candles[-1]
+    if RSI_CALL_MIN <= curr_rsi <= RSI_OVERBOUGHT_MAX and curr_rsi > prev_rsi and last["close"] > last["open"]:
+        return "CALL"
+    if RSI_OVERSOLD_MIN <= curr_rsi <= RSI_PUT_MAX and curr_rsi < prev_rsi and last["close"] < last["open"]:
+        return "PUT"
+    return None
+
+
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     """Kept same function name so the existing streaming code can call it."""
     if len(candles) < MIN_CANDLES:
@@ -540,6 +587,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         "POC_120": poc120_signal(candles),
         "EMA9_VWAP": ema9_vwap_pullback_signal(candles),
         "VWAP_TREND": vwap_trend_signal(candles),
+        "RSI_14": rsi14_signal(candles),
     }
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
@@ -575,8 +623,9 @@ def score_setup_quality(candles):
         poc120_signal(candles),
         ema9_vwap_pullback_signal(candles),
         vwap_trend_signal(candles),
+        rsi14_signal(candles),
     ]
-    return round(16.0 + 14.0 * sum(v is not None for v in votes), 2)
+    return round(16.0 + 12.0 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
@@ -794,7 +843,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 histories.setdefault(symbol, []).append(closed_bar)
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
                 if locked_order and locked_order["symbol"] == symbol and locked_order["bar_time"] == closed_bar["time"]:
-                    # Re-check the completed candle, using it as the latest candle.
                     signal, diag = evaluate_candles_pullback(histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]))
                     if signal:
                         if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
