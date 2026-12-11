@@ -10,10 +10,11 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — OTC M1 / EXPIRATION 60s
-# Estrateji (9): Auto Chart + Levels+ + POC 30 + POC 120
-#                + EMA 9/VWAP Pullback + VWAP Trend + RSI 14
-#                + Wick Rejection + Candle Body Momentum
-# Omwen 6/9 estrateji dwe dakò pou voye CALL oswa PUT.
+# Estrateji (10): Auto Chart + Levels+ + POC 30 + POC 120
+#                 + EMA 9/VWAP Pullback + VWAP Trend + RSI 14
+#                 + Wick Rejection + Candle Body Momentum
+#                 + Zone Reversal Guard
+# Omwen 7/10 estrateji dwe dakò pou voye CALL oswa PUT.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -30,9 +31,9 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy settings (9 total strategies -> at least 6 must pass)
-TOTAL_STRATEGIES = 9
-MIN_STRATEGIES_PASS = 6
+# Strategy settings (10 total strategies -> at least 7 must pass)
+TOTAL_STRATEGIES = 10
+MIN_STRATEGIES_PASS = 7
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -61,6 +62,10 @@ OPPOSITE_WICK_MAX_RATIO = 0.25
 
 # Candle body momentum settings (9th strategy)
 MIN_BODY_TO_RANGE_RATIO = 0.45
+
+# Zone reversal guard settings (10th strategy)
+ZONE_LOOKBACK = 20
+ZONE_TOLERANCE = 0.0020
 
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
@@ -118,7 +123,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-9Strategy/1.0",
+            "User-Agent": "RomarioPro-10Strategy/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -621,6 +626,53 @@ def candle_body_momentum_signal(candles):
     return None
 
 
+# =====================================================
+# STRATEGY 10 — ZONE REVERSAL GUARD (repeated support/resistance
+# bounce protection & opposite-candle flip filter)
+# =====================================================
+def zone_reversal_guard_signal(candles):
+    if len(candles) < ZONE_LOOKBACK + 2:
+        return None
+    zone_bars = candles[-(ZONE_LOOKBACK + 1):-1]
+    prev, last = candles[-2], candles[-1]
+    zone_low = min(c["low"] for c in zone_bars)
+    zone_high = max(c["high"] for c in zone_bars)
+
+    # Count repeated bullish rejections (lower wicks / green bounces) near support zone
+    support_bounces = sum(
+        1 for c in zone_bars
+        if c["low"] <= zone_low * (1.0 + ZONE_TOLERANCE)
+        and (c["close"] > c["open"] or (c["high"] - c["low"] > 0 and (min(c["open"], c["close"]) - c["low"]) / (c["high"] - c["low"]) >= 0.30))
+    )
+
+    # Count repeated bearish rejections (upper wicks / red drops) near resistance zone
+    resistance_rejections = sum(
+        1 for c in zone_bars
+        if c["high"] >= zone_high * (1.0 - ZONE_TOLERANCE)
+        and (c["close"] < c["open"] or (c["high"] - c["low"] > 0 and (c["high"] - max(c["open"], c["close"])) / (c["high"] - c["low"]) >= 0.30))
+    )
+
+    # Avoid entering PUT when price is repeatedly bouncing off the same support zone
+    # and the current candle turns green; favor CALL if bouncing cleanly with prev support.
+    if (
+        last["close"] > last["open"]
+        and last["low"] <= zone_low * (1.0 + ZONE_TOLERANCE * 1.5)
+        and support_bounces >= 2
+        and not (prev["close"] < prev["open"] and last["close"] < prev["low"])
+    ):
+        return "CALL"
+
+    if (
+        last["close"] < last["open"]
+        and last["high"] >= zone_high * (1.0 - ZONE_TOLERANCE * 1.5)
+        and resistance_rejections >= 2
+        and not (prev["close"] > prev["open"] and last["close"] > prev["high"])
+    ):
+        return "PUT"
+
+    return None
+
+
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     """Kept same function name so the existing streaming code can call it."""
     if len(candles) < MIN_CANDLES:
@@ -639,6 +691,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         "RSI_14": rsi14_signal(candles),
         "WICK_REJ": wick_rejection_signal(candles),
         "BODY_MOM": candle_body_momentum_signal(candles),
+        "ZONE_GUARD": zone_reversal_guard_signal(candles),
     }
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
@@ -677,8 +730,9 @@ def score_setup_quality(candles):
         rsi14_signal(candles),
         wick_rejection_signal(candles),
         candle_body_momentum_signal(candles),
+        zone_reversal_guard_signal(candles),
     ]
-    return round(16.0 + 9.3 * sum(v is not None for v in votes), 2)
+    return round(16.0 + 8.4 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
