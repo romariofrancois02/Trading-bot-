@@ -39,7 +39,7 @@ LEVEL_TOUCH_TOLERANCE = 0.0015
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 1.0
+CONFIRM_WINDOW_MAX = 2.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
