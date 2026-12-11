@@ -31,7 +31,7 @@ MIN_CANDLES = 122
 
 # Strategy settings (6 total strategies -> at least 4 must pass)
 TOTAL_STRATEGIES = 6
-MIN_STRATEGIES_PASS = 4
+MIN_STRATEGIES_PASS = 3
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -50,7 +50,7 @@ MAX_EXTENSION_RATIO = 0.0035
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 3.0
+CONFIRM_WINDOW_MAX = 2.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
