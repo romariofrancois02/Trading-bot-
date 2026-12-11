@@ -10,7 +10,9 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — OTC M1 / EXPIRATION 60s
-# Estrateji: Auto Chart + Levels+ + POC 30 + POC 120
+# Estrateji (6): Auto Chart + Levels+ + POC 30 + POC 120
+#                + EMA 9/VWAP Pullback + VWAP Trend
+# Omwen 4/6 estrateji dwe dakò pou voye CALL oswa PUT.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -18,17 +20,18 @@ BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 TIMEFRAME = 60
 EXPIRATION = 60
-MIN_PAYOUT = 90.0
+MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 360
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy settings
-MIN_STRATEGIES_PASS = 3       # At least 3 of 4 strategies must agree
+# Strategy settings (6 total strategies -> at least 4 must pass)
+TOTAL_STRATEGIES = 6
+MIN_STRATEGIES_PASS = 4
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 POC30_PERIOD = 30
@@ -36,10 +39,18 @@ POC120_PERIOD = 120
 POC_BINS = 24
 LEVEL_TOUCH_TOLERANCE = 0.0015
 
+# EMA 9 + VWAP settings
+EMA9_PERIOD = 9
+VWAP_LOOKBACK = 30
+PULLBACK_LOOKBACK = 5
+MAX_CROSSES_FLAT = 3
+FLAT_SPREAD_RATIO = 0.00035
+MAX_EXTENSION_RATIO = 0.0035
+
 # Pre-alert / confirmation timing
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
-CONFIRM_WINDOW_MAX = 2.0
+CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
@@ -92,7 +103,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-4Strategy/1.0",
+            "User-Agent": "RomarioPro-6Strategy/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -234,7 +245,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-        f"📊 Estrateji dakò: {signal_data['passed_rules']}/4\n"
+        f"📊 Estrateji dakò: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
         f"🧭 {vote_text}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
@@ -353,6 +364,167 @@ def poc120_signal(candles):
     return poc_signal(candles, POC120_PERIOD)
 
 
+# =====================================================
+# STRATEGIES 5 & 6 — EMA 9 + VWAP PULLBACK & VWAP TREND
+# Includes "Pa Trade" guards for flat/tangled lines and
+# overextended candles.
+# =====================================================
+def compute_ema_series(values, period):
+    if not values or len(values) < period:
+        return []
+    k = 2.0 / (period + 1.0)
+    ema = sum(values[:period]) / period
+    series = [ema]
+    for price in values[period:]:
+        ema = (price - ema) * k + ema
+        series.append(ema)
+    return series
+
+
+def compute_vwap_series(candles, lookback=VWAP_LOOKBACK):
+    if len(candles) < lookback:
+        return []
+    series = []
+    for end_idx in range(lookback, len(candles) + 1):
+        window = candles[end_idx - lookback:end_idx]
+        pv_sum = 0.0
+        vol_sum = 0.0
+        for c in window:
+            typical = (c["high"] + c["low"] + c["close"]) / 3.0
+            try:
+                vol = float(c.get("volume", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                vol = 1.0
+            vol = max(1e-9, vol)
+            pv_sum += typical * vol
+            vol_sum += vol
+        series.append(pv_sum / vol_sum if vol_sum > 0 else window[-1]["close"])
+    return series
+
+
+def align_ema_and_vwap(candles):
+    min_needed = max(EMA9_PERIOD + PULLBACK_LOOKBACK + 2, VWAP_LOOKBACK + PULLBACK_LOOKBACK + 2)
+    if len(candles) < min_needed:
+        return None
+    closes = [c["close"] for c in candles]
+    ema_raw = compute_ema_series(closes, EMA9_PERIOD)
+    vwap_raw = compute_vwap_series(candles, VWAP_LOOKBACK)
+    if not ema_raw or not vwap_raw:
+        return None
+    # Align tail lengths so ema_aligned[i] corresponds to candles[offset + i]
+    n = min(len(ema_raw), len(vwap_raw))
+    return candles[-n:], ema_raw[-n:], vwap_raw[-n:]
+
+
+def is_ema_vwap_flat(ema_series, vwap_series):
+    check_len = min(len(ema_series), len(vwap_series), 8)
+    if check_len < 4:
+        return True
+    e_sub = ema_series[-check_len:]
+    v_sub = vwap_series[-check_len:]
+    crosses = 0
+    for i in range(1, check_len):
+        prev_diff = e_sub[i - 1] - v_sub[i - 1]
+        curr_diff = e_sub[i] - v_sub[i]
+        if prev_diff == 0 or (prev_diff > 0 > curr_diff) or (prev_diff < 0 < curr_diff):
+            crosses += 1
+    ref_price = max(1e-9, abs(v_sub[-1]))
+    avg_gap = sum(abs(e_sub[i] - v_sub[i]) for i in range(check_len)) / check_len
+    if crosses >= MAX_CROSSES_FLAT and (avg_gap / ref_price) < FLAT_SPREAD_RATIO:
+        return True
+    return False
+
+
+def is_overextended(last_candle, ema9, vwap):
+    ref_price = max(1e-9, abs(ema9))
+    dist_ema = abs(last_candle["close"] - ema9) / ref_price
+    dist_vwap = abs(last_candle["close"] - vwap) / ref_price
+    return dist_ema > MAX_EXTENSION_RATIO and dist_vwap > MAX_EXTENSION_RATIO
+
+
+def ema9_vwap_pullback_signal(candles):
+    aligned = align_ema_and_vwap(candles)
+    if aligned is None:
+        return None
+    bars, ema_s, vwap_s = aligned
+    if len(bars) < PULLBACK_LOOKBACK + 1:
+        return None
+    if is_ema_vwap_flat(ema_s, vwap_s):
+        return None
+
+    last_bar = bars[-1]
+    ema9 = ema_s[-1]
+    vwap = vwap_s[-1]
+
+    if is_overextended(last_bar, ema9, vwap):
+        return None
+
+    recent_bars = bars[-(PULLBACK_LOOKBACK + 1):-1]
+    recent_ema = ema_s[-(PULLBACK_LOOKBACK + 1):-1]
+    recent_vwap = vwap_s[-(PULLBACK_LOOKBACK + 1):-1]
+
+    # CALL: EMA 9 > VWAP, pullback touches EMA 9 or enters zone between EMA 9 and VWAP
+    # without breaking below VWAP, and current candle closes green above EMA 9.
+    if ema9 > vwap and last_bar["close"] > last_bar["open"] and last_bar["close"] > ema9:
+        broke_vwap_down = any(
+            b["low"] < v * (1.0 - LEVEL_TOUCH_TOLERANCE)
+            for b, v in zip(recent_bars, recent_vwap)
+        ) or (last_bar["low"] < vwap * (1.0 - LEVEL_TOUCH_TOLERANCE))
+
+        touched_zone_call = any(
+            b["low"] <= max(e, v) * (1.0 + LEVEL_TOUCH_TOLERANCE * 0.5)
+            and b["high"] >= min(e, v) * (1.0 - LEVEL_TOUCH_TOLERANCE * 0.5)
+            for b, e, v in zip(recent_bars, recent_ema, recent_vwap)
+        ) or (
+            last_bar["low"] <= max(ema9, vwap) * (1.0 + LEVEL_TOUCH_TOLERANCE * 0.5)
+            and last_bar["high"] >= min(ema9, vwap) * (1.0 - LEVEL_TOUCH_TOLERANCE * 0.5)
+        )
+
+        if touched_zone_call and not broke_vwap_down:
+            return "CALL"
+
+    # PUT: EMA 9 < VWAP, pullback touches EMA 9 or enters zone between EMA 9 and VWAP
+    # without breaking above VWAP, and current candle closes red below EMA 9.
+    if ema9 < vwap and last_bar["close"] < last_bar["open"] and last_bar["close"] < ema9:
+        broke_vwap_up = any(
+            b["high"] > v * (1.0 + LEVEL_TOUCH_TOLERANCE)
+            for b, v in zip(recent_bars, recent_vwap)
+        ) or (last_bar["high"] > vwap * (1.0 + LEVEL_TOUCH_TOLERANCE))
+
+        touched_zone_put = any(
+            b["high"] >= min(e, v) * (1.0 - LEVEL_TOUCH_TOLERANCE * 0.5)
+            and b["low"] <= max(e, v) * (1.0 + LEVEL_TOUCH_TOLERANCE * 0.5)
+            for b, e, v in zip(recent_bars, recent_ema, recent_vwap)
+        ) or (
+            last_bar["high"] >= min(ema9, vwap) * (1.0 - LEVEL_TOUCH_TOLERANCE * 0.5)
+            and last_bar["low"] <= max(ema9, vwap) * (1.0 + LEVEL_TOUCH_TOLERANCE * 0.5)
+        )
+
+        if touched_zone_put and not broke_vwap_up:
+            return "PUT"
+
+    return None
+
+
+def vwap_trend_signal(candles):
+    aligned = align_ema_and_vwap(candles)
+    if aligned is None:
+        return None
+    bars, ema_s, vwap_s = aligned
+    if is_ema_vwap_flat(ema_s, vwap_s):
+        return None
+    last_bar = bars[-1]
+    ema9 = ema_s[-1]
+    vwap = vwap_s[-1]
+    if is_overextended(last_bar, ema9, vwap):
+        return None
+    if ema9 > vwap and last_bar["close"] > vwap and last_bar["close"] >= last_bar["open"]:
+        return "CALL"
+    if ema9 < vwap and last_bar["close"] < vwap and last_bar["close"] <= last_bar["open"]:
+        return "PUT"
+    return None
+
+
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     """Kept same function name so the existing streaming code can call it."""
     if len(candles) < MIN_CANDLES:
@@ -365,7 +537,9 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         "AUTO_CHART": auto_chart_signal(candles),
         "LEVELS_PLUS": levels_plus_signal(candles),
         "POC_30": poc30_signal(candles),
-        "POC_120": poc120_signal(candles)
+        "POC_120": poc120_signal(candles),
+        "EMA9_VWAP": ema9_vwap_pullback_signal(candles),
+        "VWAP_TREND": vwap_trend_signal(candles),
     }
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
@@ -378,13 +552,13 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     last = candles[-1]
     return {
         "direction": direction,
-        "win_prob": int(passed / 4 * 100),  # agreement score, NOT win probability
+        "win_prob": int(passed / TOTAL_STRATEGIES * 100),  # agreement score, NOT win probability
         "passed_rules": passed,
-        "total_rules": 4,
+        "total_rules": TOTAL_STRATEGIES,
         "ref_quote": last["close"],
         "candle_time": last["time"],
         "votes": votes
-    }, f"VALID_{direction} | votes={passed}/4 | {votes}"
+    }, f"VALID_{direction} | votes={passed}/{TOTAL_STRATEGIES} | {votes}"
 
 
 def score_setup_quality(candles):
@@ -394,8 +568,15 @@ def score_setup_quality(candles):
     if signal:
         return 100.0
     # Ranking only; not a win-rate estimate.
-    votes = [auto_chart_signal(candles), levels_plus_signal(candles), poc30_signal(candles), poc120_signal(candles)]
-    return round(20.0 + 20.0 * sum(v is not None for v in votes), 2)
+    votes = [
+        auto_chart_signal(candles),
+        levels_plus_signal(candles),
+        poc30_signal(candles),
+        poc120_signal(candles),
+        ema9_vwap_pullback_signal(candles),
+        vwap_trend_signal(candles),
+    ]
+    return round(16.0 + 14.0 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
@@ -533,7 +714,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             "entry_price": None, "last_price": quote
         }
         locked_order = None
-        log(f"{sym}: FINAL {signal_data['direction']} {signal_data['passed_rules']}/4; next candle {entry_str}")
+        log(f"{sym}: FINAL {signal_data['direction']} {signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}")
         return True
 
     log("Stream monitoring: " + ", ".join(symbols))
@@ -677,7 +858,7 @@ def fetch_eligible_with_retry(deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | 4 strategies | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | expiry 60s | {TOTAL_STRATEGIES} strategies (min {MIN_STRATEGIES_PASS}) | min payout {MIN_PAYOUT:.0f}%")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
         sys.exit(1)
