@@ -16,7 +16,8 @@ from datetime import datetime, timezone, timedelta
 #  5. EMA9_VWAP   6. VWAP_TREND   7. RSI_14      8. WICK_REJ
 #  9. BODY_MOM   10. ZONE_GUARD  11. BB_BOUNCE  12. MACD_MOM
 # 13. STOCH_RSI  14. ATR_GUARD  15. ENGULF_REJ
-# Omwen 10/15 estrateji dwe dakò + Konfidans >= 88.0%.
+# Minimum 9/15 estrateji + Konfidans >= 72.0%.
+# PREPARE apati 6/15 ak konfidans >= 65.0%.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -33,12 +34,12 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy & confidence settings (15 strategies -> min 10/15 & >= 88% confidence)
+# Strategy & confidence settings (15 strategies -> min 9/15 & >= 72% confidence)
 TOTAL_STRATEGIES = 15
 MIN_STRATEGIES_PASS = 9
-PREPARE_MIN_STRATEGIES = 8
-MIN_CONFIDENCE = 88.0
-PREPARE_MIN_CONFIDENCE = 80.0
+PREPARE_MIN_STRATEGIES = 6
+MIN_CONFIDENCE = 72.0
+PREPARE_MIN_CONFIDENCE = 65.0
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -146,7 +147,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-15Strategy/1.0",
+            "User-Agent": "RomarioPro-15Strategy/1.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -810,7 +811,6 @@ def atr_spike_guard_signal(candles):
         return None
     last = candles[-1]
     rng = last["high"] - last["low"]
-    # Reject candles with extreme spike range relative to ATR
     if rng > atr * MAX_SPIKE_ATR_MULT:
         return None
     if last["close"] > last["open"]:
@@ -845,7 +845,7 @@ def engulfing_rejection_signal(candles):
 def compute_confidence(candles, direction, passed, votes):
     """Calculates a 0-100 confidence score based on vote agreement + candle structure."""
     vote_ratio = passed / float(TOTAL_STRATEGIES)
-    base_conf = vote_ratio * 100.0
+    base_conf = vote_ratio * 100.0 + 12.0
 
     last = candles[-1]
     rng = max(1e-12, last["high"] - last["low"])
