@@ -16,8 +16,8 @@ from datetime import datetime, timezone, timedelta
 #  5. EMA9_VWAP   6. VWAP_TREND   7. RSI_14      8. WICK_REJ
 #  9. BODY_MOM   10. ZONE_GUARD  11. BB_BOUNCE  12. MACD_MOM
 # 13. STOCH_RSI  14. ATR_GUARD  15. ENGULF_REJ
-# Minimum 9/15 estrateji + Konfidans >= 72.0%.
-# PREPARE apati 6/15 ak konfidans >= 65.0%.
+# Minimum 10/15 estrateji + WICK_REJ obligatwa + Konfidans >= 72.0%.
+# PREPARE apati 7/15 ak konfidans >= 65.0%.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -34,12 +34,13 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy & confidence settings (15 strategies -> min 9/15 & >= 72% confidence)
+# Strategy & confidence settings (15 strategies -> min 10/15 + WICK_REJ required)
 TOTAL_STRATEGIES = 15
-MIN_STRATEGIES_PASS = 9
-PREPARE_MIN_STRATEGIES = 6
+MIN_STRATEGIES_PASS = 10
+PREPARE_MIN_STRATEGIES = 7
 MIN_CONFIDENCE = 72.0
 PREPARE_MIN_CONFIDENCE = 65.0
+REQUIRE_WICK_AGREEMENT = True
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -147,7 +148,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-15Strategy/1.1",
+            "User-Agent": "RomarioPro-15Strategy/1.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -308,13 +309,18 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     )
 
 
-def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
+def handle_trade_result(pair, payout, is_win, entry_price, exit_price, signal_data=None):
     display = format_display_pair(pair)
+    extra = ""
+    if signal_data:
+        votes = signal_data.get("votes", {})
+        missing = [k for k, v in votes.items() if v != signal_data.get("direction")]
+        extra = f" | conf={signal_data.get('confidence', 0):.1f}% | manke={','.join(missing) or 'none'}"
     if is_win:
-        msg = f"✅ WIN (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)}"
+        msg = f"✅ WIN (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)}{extra}"
     else:
         register_loss(pair)
-        msg = f"❌ LOSS (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)} | Pè a an poz 30 minit"
+        msg = f"❌ LOSS (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)}{extra} | Pè a an poz 30 minit"
     send_telegram_fn(msg)
 
 
@@ -861,6 +867,8 @@ def compute_confidence(candles, direction, passed, votes):
             bonus += 2.0
         if votes.get("ATR_GUARD") == "CALL":
             bonus += 1.5
+        if votes.get("WICK_REJ") == "CALL":
+            bonus += 2.0
     elif direction == "PUT" and last["close"] < last["open"]:
         bonus += 3.5 * body_strength
         if votes.get("EMA9_VWAP") == "PUT" and votes.get("VWAP_TREND") == "PUT":
@@ -869,6 +877,8 @@ def compute_confidence(candles, direction, passed, votes):
             bonus += 2.0
         if votes.get("ATR_GUARD") == "PUT":
             bonus += 1.5
+        if votes.get("WICK_REJ") == "PUT":
+            bonus += 2.0
 
     if direction == "CALL" and last["close"] < last["open"]:
         bonus -= 10.0
@@ -911,6 +921,8 @@ def evaluate_best_setup(candles, symbol=None, next_candle_time=None, for_prepare
         opp = sum(v == ("PUT" if direction == "CALL" else "CALL") for v in votes.values())
         if passed <= opp:
             continue
+        if not for_prepare and REQUIRE_WICK_AGREEMENT and votes.get("WICK_REJ") != direction:
+            continue
         conf = compute_confidence(candles, direction, passed, votes)
         min_pass_req = PREPARE_MIN_STRATEGIES if for_prepare else MIN_STRATEGIES_PASS
         min_conf_req = PREPARE_MIN_CONFIDENCE if for_prepare else MIN_CONFIDENCE
@@ -920,7 +932,7 @@ def evaluate_best_setup(candles, symbol=None, next_candle_time=None, for_prepare
     if not candidates:
         call_v = sum(v == "CALL" for v in votes.values())
         put_v = sum(v == "PUT" for v in votes.values())
-        return None, f"NO_SETUP | CALL={call_v} PUT={put_v} | {votes}"
+        return None, f"NO_SETUP | CALL={call_v} PUT={put_v} WICK={votes.get('WICK_REJ')} | {votes}"
 
     candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
     best_conf, best_passed, best_dir = candidates[0]
@@ -1066,7 +1078,7 @@ def finalize_pending_trade(pending, last_prices):
         return
     is_win = ((pending["direction"] == "CALL" and exit_price > entry) or
               (pending["direction"] == "PUT" and exit_price < entry))
-    handle_trade_result(sym, pending["payout"], is_win, entry, exit_price)
+    handle_trade_result(sym, pending["payout"], is_win, entry, exit_price, pending.get("signal_data"))
     log(f"{sym}: estimated result {'WIN' if is_win else 'LOSS'}")
 
 
@@ -1086,6 +1098,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         nonlocal signals_sent, active_trade, locked_order
         if signal_data["passed_rules"] < MIN_STRATEGIES_PASS or signal_data["confidence"] < MIN_CONFIDENCE:
             return False
+        if REQUIRE_WICK_AGREEMENT and signal_data.get("votes", {}).get("WICK_REJ") != signal_data["direction"]:
+            return False
         payout = payout_map.get(sym, MIN_PAYOUT)
         entry_ts = compute_entry_timestamp(bar_time)
         allowed, reason = can_send_signal(sym, entry_ts, commit=False)
@@ -1101,7 +1115,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         active_trade = {
             "symbol": sym, "payout": payout, "direction": signal_data["direction"],
             "entry_time": entry_ts, "expiry_time": entry_ts + EXPIRATION,
-            "entry_price": None, "last_price": quote
+            "entry_price": None, "last_price": quote, "signal_data": signal_data
         }
         locked_order = None
         log(f"{sym}: FINAL {signal_data['direction']} conf={signal_data['confidence']:.1f}% {signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}")
