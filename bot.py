@@ -16,8 +16,8 @@ from datetime import datetime, timezone, timedelta
 #  5. EMA9_VWAP   6. VWAP_TREND   7. RSI_14      8. WICK_REJ
 #  9. BODY_MOM   10. ZONE_GUARD  11. BB_BOUNCE  12. MACD_MOM
 # 13. STOCH_RSI  14. ATR_GUARD  15. ENGULF_REJ
-# Minimum 10/15 estrateji + WICK_REJ obligatwa + Konfidans >= 72.0%.
-# PREPARE apati 7/15 ak konfidans >= 65.0%.
+# Final: min 10/15 + WICK_REJ obligatwa + Konfidans >= 78.0%.
+# PREPARE: min 9/15 + WICK_REJ obligatwa + Konfidans >= 75.0%.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -34,12 +34,12 @@ RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
-# Strategy & confidence settings (15 strategies -> min 10/15 + WICK_REJ required)
+# Strategy & confidence settings (15 strategies)
 TOTAL_STRATEGIES = 15
 MIN_STRATEGIES_PASS = 10
-PREPARE_MIN_STRATEGIES = 7
-MIN_CONFIDENCE = 72.0
-PREPARE_MIN_CONFIDENCE = 65.0
+PREPARE_MIN_STRATEGIES = 9
+MIN_CONFIDENCE = 78.0
+PREPARE_MIN_CONFIDENCE = 75.0
 REQUIRE_WICK_AGREEMENT = True
 
 AUTO_CHART_LOOKBACK = 12
@@ -148,7 +148,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-15Strategy/1.2",
+            "User-Agent": "RomarioPro-15Strategy/1.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -285,9 +285,10 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, directi
     return send_telegram_fn(msg)
 
 
-def send_cancelled_pair_alert(symbol, direction):
+def send_cancelled_pair_alert(symbol, direction, reason=""):
+    detail = f" ({reason})" if reason else ""
     return send_telegram_fn(
-        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime."
+        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime{detail}."
     )
 
 
@@ -295,14 +296,11 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     direction = signal_data["direction"]
     emoji = "🟢" if direction == "CALL" else "🔴"
     quote = entry_quote if entry_quote is not None else signal_data["ref_quote"]
-    votes = signal_data["votes"]
-    vote_text = " | ".join(f"{k}:{v or '-'}" for k, v in votes.items())
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"📈 Konfidans: {signal_data['confidence']:.1f}% (Min: {MIN_CONFIDENCE:.0f}%)\n"
-        f"📊 Estrateji dakò: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
-        f"🧭 {vote_text}\n"
+        f"📊 Konfime: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -313,9 +311,7 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price, signal_da
     display = format_display_pair(pair)
     extra = ""
     if signal_data:
-        votes = signal_data.get("votes", {})
-        missing = [k for k, v in votes.items() if v != signal_data.get("direction")]
-        extra = f" | conf={signal_data.get('confidence', 0):.1f}% | manke={','.join(missing) or 'none'}"
+        extra = f" | conf={signal_data.get('confidence', 0):.1f}% | {signal_data.get('passed_rules', 0)}/{TOTAL_STRATEGIES}"
     if is_win:
         msg = f"✅ WIN (estimasyon pri) | {display} | {format_price(entry_price)} → {format_price(exit_price)}{extra}"
     else:
@@ -915,24 +911,31 @@ def evaluate_best_setup(candles, symbol=None, next_candle_time=None, for_prepare
         "ENGULF_REJ": engulfing_rejection_signal(candles),
     }
 
+    min_pass_req = PREPARE_MIN_STRATEGIES if for_prepare else MIN_STRATEGIES_PASS
+    min_conf_req = PREPARE_MIN_CONFIDENCE if for_prepare else MIN_CONFIDENCE
+    reasons = []
     candidates = []
+
     for direction in ("CALL", "PUT"):
         passed = sum(v == direction for v in votes.values())
         opp = sum(v == ("PUT" if direction == "CALL" else "CALL") for v in votes.values())
         if passed <= opp:
+            reasons.append(f"{direction}:opp({opp})>=pass({passed})")
             continue
-        if not for_prepare and REQUIRE_WICK_AGREEMENT and votes.get("WICK_REJ") != direction:
+        if REQUIRE_WICK_AGREEMENT and votes.get("WICK_REJ") != direction:
+            reasons.append(f"{direction}:WICK_REJ={votes.get('WICK_REJ') or 'none'}")
             continue
         conf = compute_confidence(candles, direction, passed, votes)
-        min_pass_req = PREPARE_MIN_STRATEGIES if for_prepare else MIN_STRATEGIES_PASS
-        min_conf_req = PREPARE_MIN_CONFIDENCE if for_prepare else MIN_CONFIDENCE
-        if passed >= min_pass_req and conf >= min_conf_req:
-            candidates.append((conf, passed, direction))
+        if passed < min_pass_req:
+            reasons.append(f"{direction}:pass={passed}/{min_pass_req}")
+            continue
+        if conf < min_conf_req:
+            reasons.append(f"{direction}:conf={conf:.1f}%<{min_conf_req:.1f}%")
+            continue
+        candidates.append((conf, passed, direction))
 
     if not candidates:
-        call_v = sum(v == "CALL" for v in votes.values())
-        put_v = sum(v == "PUT" for v in votes.values())
-        return None, f"NO_SETUP | CALL={call_v} PUT={put_v} WICK={votes.get('WICK_REJ')} | {votes}"
+        return None, " | ".join(reasons) if reasons else "no_setup"
 
     candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
     best_conf, best_passed, best_dir = candidates[0]
@@ -1204,7 +1207,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                             active_trade["entry_price"] = price
                     else:
                         log(f"{symbol}: pre-alert cancelled: {diag}")
-                        send_cancelled_pair_alert(symbol, locked_order["direction"])
+                        send_cancelled_pair_alert(symbol, locked_order["direction"], diag)
                         locked_order = None
                 current_bars[symbol] = {"time": bucket, "open": price, "high": price, "low": price, "close": price}
                 current = current_bars[symbol]
@@ -1259,7 +1262,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     current["final_verified"] = True
                     if locked_order and locked_order["symbol"] == symbol:
                         log(f"{symbol}: final check failed: {diag}")
-                        send_cancelled_pair_alert(symbol, locked_order["direction"])
+                        send_cancelled_pair_alert(symbol, locked_order["direction"], diag)
                         locked_order = None
     finally:
         response.close()
