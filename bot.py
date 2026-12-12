@@ -16,8 +16,8 @@ from datetime import datetime, timezone, timedelta
 #  5. EMA9_VWAP   6. VWAP_TREND   7. RSI_14      8. WICK_REJ
 #  9. BODY_MOM   10. ZONE_GUARD  11. BB_BOUNCE  12. MACD_MOM
 # 13. STOCH_RSI  14. ATR_GUARD  15. ENGULF_REJ
-# Final: min 10/15 + WICK_REJ obligatwa + Konfidans >= 78.0%.
-# PREPARE: min 9/15 + WICK_REJ obligatwa + Konfidans >= 75.0%.
+# Final: min 10/15 + WICK_REJ + opp <= 3 + Konfidans >= 78.0%.
+# PREPARE: min 9/15 + WICK_REJ + opp <= 3 + Konfidans >= 76.0%.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -39,8 +39,10 @@ TOTAL_STRATEGIES = 15
 MIN_STRATEGIES_PASS = 10
 PREPARE_MIN_STRATEGIES = 9
 MIN_CONFIDENCE = 78.0
-PREPARE_MIN_CONFIDENCE = 75.0
+PREPARE_MIN_CONFIDENCE = 76.0
+MAX_OPPOSITE_VOTES = 3
 REQUIRE_WICK_AGREEMENT = True
+ALLOW_CRYPTO_STOCK_OTC = False
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -92,13 +94,14 @@ ATR_PERIOD = 14
 MAX_SPIKE_ATR_MULT = 2.1
 
 # Pre-alert / confirmation timing
-PRE_ALERT_MAX = 35.0
+PRE_ALERT_MAX = 18.0
 PRE_ALERT_MIN = 5.0
 CONFIRM_WINDOW_MAX = 2.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
 MAJOR_CURRENCIES = {"USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"}
+CRYPTO_TICKERS = {"BTC", "ETH", "BNB", "SOL", "XRP", "ADA", "DOGE", "LTC", "TRX", "TON", "AVAX", "LINK", "DOT", "MATIC"}
 TOXIC_CURRENCIES = (
     "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB", "INR", "CNH", "CNY", "THB",
     "HUF", "SEK", "NOK", "MYR", "SYP", "NGN", "IDR", "OMR", "PKR", "UAH",
@@ -148,7 +151,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-15Strategy/1.3",
+            "User-Agent": "RomarioPro-15Strategy/1.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -171,13 +174,20 @@ def format_display_pair(symbol):
 
 
 def is_clean_pair(symbol):
-    up = symbol.upper()
+    up = symbol.strip().upper()
+    if up.startswith("#"):
+        return ALLOW_CRYPTO_STOCK_OTC
     base = up.replace("_OTC", "").replace("-OTC", "").replace("/", "")
     if any(code in base for code in TOXIC_CURRENCIES):
         return False
     if len(base) == 6 and base.isalpha():
-        return base[:3] in MAJOR_CURRENCIES and base[3:] in MAJOR_CURRENCIES
-    return True
+        c1, c2 = base[:3], base[3:]
+        if not ALLOW_CRYPTO_STOCK_OTC and (c1 in CRYPTO_TICKERS or c2 in CRYPTO_TICKERS):
+            return False
+        return c1 in MAJOR_CURRENCIES and c2 in MAJOR_CURRENCIES
+    if not ALLOW_CRYPTO_STOCK_OTC and any(t in base for t in CRYPTO_TICKERS):
+        return False
+    return ALLOW_CRYPTO_STOCK_OTC
 
 
 def compute_entry_timestamp(bar_time):
@@ -919,6 +929,9 @@ def evaluate_best_setup(candles, symbol=None, next_candle_time=None, for_prepare
     for direction in ("CALL", "PUT"):
         passed = sum(v == direction for v in votes.values())
         opp = sum(v == ("PUT" if direction == "CALL" else "CALL") for v in votes.values())
+        if opp > MAX_OPPOSITE_VOTES:
+            reasons.append(f"{direction}:opp({opp})>{MAX_OPPOSITE_VOTES}")
+            continue
         if passed <= opp:
             reasons.append(f"{direction}:opp({opp})>=pass({passed})")
             continue
