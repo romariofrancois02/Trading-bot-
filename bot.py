@@ -50,7 +50,7 @@ RSI_MAX = 70.0
 # FOUR STRATEGIES
 # =====================================================
 
-MIN_STRATEGIES_PASS = 3
+MIN_STRATEGIES_PASS = 2
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
