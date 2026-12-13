@@ -16,8 +16,8 @@ from datetime import datetime, timezone, timedelta
 #  5. EMA9_VWAP   6. VWAP_TREND   7. RSI_14      8. WICK_REJ
 #  9. BODY_MOM   10. ZONE_GUARD  11. BB_BOUNCE  12. MACD_MOM
 # 13. STOCH_RSI  14. ATR_GUARD  15. ENGULF_REJ
-# Final: min 10/15 + WICK_REJ + opp <= 3 + Konfidans >= 78.0%.
-# PREPARE: min 9/15 + WICK_REJ + opp <= 3 + Konfidans >= 76.0%.
+# Final: min 10/15 + WICK_REJ + opp <= 2 + Konfidans >= 78.0%.
+# PREPARE: min 9/15 + WICK_REJ + opp <= 2 + Konfidans >= 76.0%.
 # Manual alerts only. No automatic trading.
 # =====================================================
 VERSION = "ROMARIO PRO"
@@ -30,7 +30,7 @@ MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 360
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
@@ -40,9 +40,10 @@ MIN_STRATEGIES_PASS = 10
 PREPARE_MIN_STRATEGIES = 9
 MIN_CONFIDENCE = 78.0
 PREPARE_MIN_CONFIDENCE = 76.0
-MAX_OPPOSITE_VOTES = 3
+MAX_OPPOSITE_VOTES = 2
 REQUIRE_WICK_AGREEMENT = True
 ALLOW_CRYPTO_STOCK_OTC = False
+SEND_CANCELLED_TELEGRAM = False
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -94,9 +95,9 @@ ATR_PERIOD = 14
 MAX_SPIKE_ATR_MULT = 2.1
 
 # Pre-alert / confirmation timing
-PRE_ALERT_MAX = 18.0
-PRE_ALERT_MIN = 5.0
-CONFIRM_WINDOW_MAX = 3.0
+PRE_ALERT_MAX = 12.0
+PRE_ALERT_MIN = 4.0
+CONFIRM_WINDOW_MAX = 2.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # Pair filtering and cooldown
@@ -151,7 +152,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-15Strategy/1.4",
+            "User-Agent": "RomarioPro-15Strategy/1.6",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -296,6 +297,8 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, directi
 
 
 def send_cancelled_pair_alert(symbol, direction, reason=""):
+    if not SEND_CANCELLED_TELEGRAM:
+        return False
     detail = f" ({reason})" if reason else ""
     return send_telegram_fn(
         f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime{detail}."
