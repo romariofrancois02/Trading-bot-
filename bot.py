@@ -43,7 +43,6 @@ PREPARE_MIN_CONFIDENCE = 76.0
 MAX_OPPOSITE_VOTES = 3
 REQUIRE_WICK_AGREEMENT = True
 ALLOW_CRYPTO_STOCK_OTC = False
-SEND_CANCELLED_TELEGRAM = False
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -152,7 +151,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-15Strategy/1.5",
+            "User-Agent": "RomarioPro-15Strategy/1.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -297,8 +296,6 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, directi
 
 
 def send_cancelled_pair_alert(symbol, direction, reason=""):
-    if not SEND_CANCELLED_TELEGRAM:
-        return False
     detail = f" ({reason})" if reason else ""
     return send_telegram_fn(
         f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime{detail}."
