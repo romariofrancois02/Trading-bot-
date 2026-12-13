@@ -2,7 +2,6 @@ import os
 import sys
 import json
 import time
-import math
 import logging
 import threading
 import requests
@@ -10,26 +9,26 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO CORE v2.0 — OTC M1 / EXPIRATION 60s
-# 6 Blòk Nwayo (pa gen 15 endikatè ki ap repete):
-#  1. TREND_EMA     (EMA 8 / EMA 21)
-#  2. SR_BOUNCE     (Support / Resistance 25 bouji)
-#  3. RSI_FILTER    (RSI 14)
-#  4. BB_EXTREME    (Bollinger Bands 20, 2.0)
-#  5. WICK_CONFIRM  (Rejè mèch nan direksyon siyal la)
-#  6. CANDLE_CLOSE  (Fèmti bouji a nan bon direksyon)
+# ROMARIO EMA20-50 v4.0 — M1 CHART | 2:00 / 3:00 EXPIRY
+# Rèsèt Egzak (tout lòt estrateji efase):
+#  - EMA 20 (Rapid) & EMA 50 (Tandans) separe
+#  - ADX (14) ant 25 ak 40
+#  - Pullback 1-2 bouji opoze touche EMA 20 san kase EMA 50
+#  - RSI (14): CALL [45..60], PUT [40..55]
+#  - Deklanchè: Premye bouji aliyen fèmen sou lòt bò EMA 20
 #
 # Telegram voye sèlman:
 #  - ⚡ PREPARE (avèk Konfidans %)
-#  - Siyal Final (CALL / PUT pou Next Candle 60s)
+#  - Siyal Final (CALL / PUT pou 2 oswa 3 minit)
 #  - ✅ WIN (lè estimasyon pri a montre li genyen)
 # Manual alerts only. No automatic trading.
 # =====================================================
-VERSION = "ROMARIO CORE v2.0"
+VERSION = "ROMARIO EMA20-50 v4.0"
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 TIMEFRAME = 60
-EXPIRATION = 60
+EXPIRATION_MINUTES = 2          # Mete 2 oswa 3 (2:00 oswa 3:00 expiry)
+EXPIRATION = EXPIRATION_MINUTES * 60
 MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 360
@@ -37,41 +36,42 @@ MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
 RESCAN_INTERVAL = 180
 CANDLE_LIMIT = 120
-MIN_CANDLES = 60
+MIN_CANDLES = 65
 
-# Core rules (6 blocks)
-TOTAL_BLOCKS = 6
-PREPARE_MIN_BLOCKS = 4
-FINAL_MIN_BLOCKS = 5
-MAX_OPPOSITE_BLOCKS = 1
-REQUIRE_WICK_CONFIRM = True
+# Exact indicator parameters
+EMA_FAST_PERIOD = 20
+EMA_SLOW_PERIOD = 50
+RSI_PERIOD = 14
+ADX_PERIOD = 14
+
+ADX_MIN = 25.0
+ADX_MAX = 40.0
+
+RSI_CALL_MIN = 45.0
+RSI_CALL_MAX = 60.0
+RSI_PUT_MIN = 40.0
+RSI_PUT_MAX = 55.0
+
+MIN_EMA_SEPARATION_RATIO = 0.0004   # 2 liy yo separe (yo pa kole ansanm)
+EMA_TOUCH_TOLERANCE = 0.0008       # Bouji pullback la vin touche EMA 20
+MAX_PULLBACK_CANDLES = 2           # 1 oswa 2 bouji pullback
+
 PREPARE_MIN_CONFIDENCE = 75.0
 FINAL_MIN_CONFIDENCE = 80.0
 ALLOW_CRYPTO_STOCK_OTC = False
 
-# Telegram visibility rules (only PREPARE, FINAL signal, and WIN)
+# Timing (seconds before M1 candle close)
+PREPARE_MAX_SEC = 10.0
+PREPARE_MIN_SEC = 4.0
+CONFIRM_MAX_SEC = 2.0
+CONFIRM_MIN_SEC = 0.0
+
+# Telegram visibility (PREPARE, FINAL, WIN only)
 SEND_PREPARE_TELEGRAM = True
 SEND_FINAL_TELEGRAM = True
 SEND_WIN_TELEGRAM = True
 SEND_LOSS_TELEGRAM = False
 SEND_CANCELLED_TELEGRAM = False
-
-# Indicator parameters
-EMA_FAST = 8
-EMA_SLOW = 21
-SR_LOOKBACK = 25
-SR_TOLERANCE = 0.0015
-RSI_PERIOD = 14
-BB_PERIOD = 20
-BB_STD = 2.0
-MIN_WICK_RATIO = 0.30
-MAX_OPP_WICK_RATIO = 0.25
-
-# Timing windows (seconds before candle close)
-PREPARE_MAX_SEC = 10.0
-PREPARE_MIN_SEC = 4.0
-CONFIRM_MAX_SEC = 2.0
-CONFIRM_MIN_SEC = 0.0
 
 # Pair filters
 MAJOR_CURRENCIES = {"USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"}
@@ -125,7 +125,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioCore/2.0",
+            "User-Agent": "RomarioEMA20-50/4.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -171,9 +171,9 @@ def compute_entry_timestamp(bar_time):
 def can_send_signal(pair, entry_time, commit=False):
     now = time.time()
     if now < pair_cooldown.get(pair, 0):
-        return False, "pair_in_cooldown"
+        return False, "cooldown"
     if sent_candles.get(pair) == entry_time:
-        return False, "duplicate_candle"
+        return False, "duplicate"
     if commit:
         sent_candles[pair] = entry_time
     return True, "ok"
@@ -265,7 +265,7 @@ def send_prepare_alert(symbol, payout, entry_time_str, sec_left, direction, conf
     msg = (
         f"⚡ PREPARE {direction} | {format_display_pair(symbol)} ({payout:.0f}%)\n"
         f"📈 Konfidans: {confidence:.1f}%\n"
-        f"🕒 Next Candle: {entry_time_str} UTC-5 ({int(max(1, sec_left))}s rete)"
+        f"⏱️ Ekspirasyon: {EXPIRATION_MINUTES} min | Next Candle: {entry_time_str} UTC-5 ({int(max(1, sec_left))}s rete)"
     )
     return send_telegram_fn(msg)
 
@@ -281,7 +281,8 @@ def send_final_signal_alert(pair, payout, entry_time_str, signal_data, entry_quo
         f"{emoji} {direction} | {format_display_pair(pair)} ({payout:.0f}%)\n"
         f"📈 Konfidans: {signal_data['confidence']:.1f}%\n"
         f"🎯 Kot: {format_price(quote)}\n"
-        f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)"
+        f"⏱️ Ekspirasyon: {EXPIRATION_MINUTES} min ({EXPIRATION}s)\n"
+        f"⏭️ Next Candle: {entry_time_str} (UTC-5)"
     )
     return send_telegram_fn(msg)
 
@@ -293,17 +294,17 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price, signal_da
         log(f"WIN {display}: {format_price(entry_price)} -> {format_price(exit_price)}{conf_txt}")
         if SEND_WIN_TELEGRAM:
             msg = (
-                f"✅ WIN | {display}\n"
+                f"✅ WIN | {display} ({EXPIRATION_MINUTES} min)\n"
                 f"📈 Konfidans: {signal_data['confidence']:.1f}%\n" if signal_data else f"✅ WIN | {display}\n"
-            ).rstrip()
-            if not signal_data:
-                msg = f"✅ WIN | {display} | {format_price(entry_price)} → {format_price(exit_price)}"
-            else:
+            )
+            if signal_data:
                 msg = (
-                    f"✅ WIN | {display}\n"
+                    f"✅ WIN | {display} ({EXPIRATION_MINUTES} min)\n"
                     f"📈 Konfidans: {signal_data['confidence']:.1f}%\n"
                     f"🎯 {format_price(entry_price)} → {format_price(exit_price)}"
                 )
+            else:
+                msg = f"✅ WIN | {display} | {format_price(entry_price)} → {format_price(exit_price)}"
             send_telegram_fn(msg)
     else:
         register_loss(pair)
@@ -313,135 +314,110 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price, signal_da
 
 
 # =====================================================
-# 6 CORE BLOCKS
+# INDICATORS: EMA 20, EMA 50, RSI 14, ADX 14
 # =====================================================
-def ema_last(values, period):
+def compute_ema_series(values, period):
     if not values or len(values) < period:
-        return None
+        return []
     k = 2.0 / (period + 1.0)
-    ema = sum(values[:period]) / period
+    ema = sum(values[:period]) / float(period)
+    series = [ema]
     for v in values[period:]:
         ema = (v - ema) * k + ema
-    return ema
+        series.append(ema)
+    return series
 
 
-def block_trend_ema(candles):
-    closes = [c["close"] for c in candles]
-    fast = ema_last(closes, EMA_FAST)
-    slow = ema_last(closes, EMA_SLOW)
-    if fast is None or slow is None:
-        return None
-    if fast > slow and candles[-1]["close"] > slow:
-        return "CALL"
-    if fast < slow and candles[-1]["close"] < slow:
-        return "PUT"
-    return None
-
-
-def block_sr_bounce(candles):
-    if len(candles) < SR_LOOKBACK + 2:
-        return None
-    w = candles[-(SR_LOOKBACK + 1):-1]
-    sup = min(c["low"] for c in w)
-    res = max(c["high"] for c in w)
-    last = candles[-1]
-    if last["low"] <= sup * (1.0 + SR_TOLERANCE) and last["close"] > sup and last["close"] > last["open"]:
-        return "CALL"
-    if last["high"] >= res * (1.0 - SR_TOLERANCE) and last["close"] < res and last["close"] < last["open"]:
-        return "PUT"
-    return None
-
-
-def block_rsi_filter(candles):
-    closes = [c["close"] for c in candles]
-    if len(closes) <= RSI_PERIOD + 1:
+def compute_rsi_last(closes, period=RSI_PERIOD):
+    if not closes or len(closes) <= period:
         return None
     gains, losses = [], []
     for i in range(1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        gains.append(max(0.0, d))
-        losses.append(max(0.0, -d))
-    avg_g = sum(gains[:RSI_PERIOD]) / RSI_PERIOD
-    avg_l = sum(losses[:RSI_PERIOD]) / RSI_PERIOD
-    for i in range(RSI_PERIOD, len(gains)):
-        avg_g = (avg_g * (RSI_PERIOD - 1) + gains[i]) / RSI_PERIOD
-        avg_l = (avg_l * (RSI_PERIOD - 1) + losses[i]) / RSI_PERIOD
-    rsi = 100.0 if avg_l == 0 else (100.0 - 100.0 / (1.0 + avg_g / avg_l))
-    last = candles[-1]
-    if 45.0 <= rsi <= 72.0 and last["close"] > last["open"]:
-        return "CALL"
-    if 28.0 <= rsi <= 55.0 and last["close"] < last["open"]:
-        return "PUT"
-    return None
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(0.0, diff))
+        losses.append(max(0.0, -diff))
+    avg_g = sum(gains[:period]) / float(period)
+    avg_l = sum(losses[:period]) / float(period)
+    for i in range(period, len(gains)):
+        avg_g = (avg_g * (period - 1) + gains[i]) / float(period)
+        avg_l = (avg_l * (period - 1) + losses[i]) / float(period)
+    if avg_l == 0:
+        return 100.0 if avg_g > 0 else 50.0
+    rs = avg_g / avg_l
+    return 100.0 - (100.0 / (1.0 + rs))
 
 
-def block_bb_extreme(candles):
-    if len(candles) < BB_PERIOD:
+def compute_adx_last(candles, period=ADX_PERIOD):
+    if len(candles) < (period * 2) + 1:
         return None
-    closes = [c["close"] for c in candles[-BB_PERIOD:]]
-    mean = sum(closes) / BB_PERIOD
-    std = math.sqrt(sum((x - mean) ** 2 for x in closes) / BB_PERIOD)
-    if std <= 0:
+    trs, plus_dms, minus_dms = [], [], []
+    for i in range(1, len(candles)):
+        prev = candles[i - 1]
+        cur = candles[i]
+        up_move = cur["high"] - prev["high"]
+        down_move = prev["low"] - cur["low"]
+
+        plus_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
+        tr = max(
+            cur["high"] - cur["low"],
+            abs(cur["high"] - prev["close"]),
+            abs(cur["low"] - prev["close"])
+        )
+        trs.append(tr)
+        plus_dms.append(plus_dm)
+        minus_dms.append(minus_dm)
+
+    if len(trs) < period:
         return None
-    lower = mean - BB_STD * std
-    upper = mean + BB_STD * std
-    last = candles[-1]
-    if last["low"] <= lower * (1.0 + SR_TOLERANCE) and last["close"] > lower and last["close"] > last["open"]:
-        return "CALL"
-    if last["high"] >= upper * (1.0 - SR_TOLERANCE) and last["close"] < upper and last["close"] < last["open"]:
-        return "PUT"
-    return None
 
+    sm_tr = sum(trs[:period])
+    sm_plus = sum(plus_dms[:period])
+    sm_minus = sum(minus_dms[:period])
+    dxs = []
 
-def block_wick_confirm(candles):
-    last = candles[-1]
-    rng = last["high"] - last["low"]
-    if rng <= 0:
+    def calc_dx(atr_s, p_s, m_s):
+        if atr_s <= 0:
+            return 0.0
+        plus_di = 100.0 * (p_s / atr_s)
+        minus_di = 100.0 * (m_s / atr_s)
+        denom = plus_di + minus_di
+        if denom <= 0:
+            return 0.0
+        return 100.0 * abs(plus_di - minus_di) / denom
+
+    dxs.append(calc_dx(sm_tr, sm_plus, sm_minus))
+    for i in range(period, len(trs)):
+        sm_tr = sm_tr - (sm_tr / float(period)) + trs[i]
+        sm_plus = sm_plus - (sm_plus / float(period)) + plus_dms[i]
+        sm_minus = sm_minus - (sm_minus / float(period)) + minus_dms[i]
+        dxs.append(calc_dx(sm_tr, sm_plus, sm_minus))
+
+    if len(dxs) < period:
         return None
-    upper = last["high"] - max(last["open"], last["close"])
-    lower = min(last["open"], last["close"]) - last["low"]
-    if last["close"] > last["open"] and (lower / rng) >= MIN_WICK_RATIO and (upper / rng) <= MAX_OPP_WICK_RATIO:
-        return "CALL"
-    if last["close"] < last["open"] and (upper / rng) >= MIN_WICK_RATIO and (lower / rng) <= MAX_OPP_WICK_RATIO:
-        return "PUT"
-    return None
+    adx = sum(dxs[:period]) / float(period)
+    for dx in dxs[period:]:
+        adx = ((adx * (period - 1)) + dx) / float(period)
+    return adx
 
 
-def block_candle_close(candles):
-    last = candles[-1]
-    rng = last["high"] - last["low"]
-    if rng <= 0:
-        return None
-    body = abs(last["close"] - last["open"])
-    if (body / rng) < 0.40:
-        return None
-    if last["close"] > last["open"]:
-        return "CALL"
-    if last["close"] < last["open"]:
-        return "PUT"
-    return None
+def is_red_candle(c):
+    return c["close"] < c["open"]
 
 
-def score_confidence(candles, direction, passed, opp, votes):
-    base = (passed / float(TOTAL_BLOCKS)) * 78.0
-    last = candles[-1]
-    rng = max(1e-12, last["high"] - last["low"])
-    body_ratio = min(1.0, abs(last["close"] - last["open"]) / rng)
-    conf = base + (body_ratio * 12.0)
-    if votes.get("WICK_CONFIRM") == direction:
-        conf += 5.0
-    if votes.get("TREND_EMA") == direction:
-        conf += 4.0
-    if opp == 0:
-        conf += 4.0
-    elif opp == 1:
-        conf += 1.0
-    else:
-        conf -= 8.0
-    return round(max(0.0, min(99.0, conf)), 1)
+def is_green_candle(c):
+    return c["close"] > c["open"]
 
 
-def evaluate_setup(candles, symbol=None, next_candle_time=None, is_prepare=False):
+def evaluate_ema20_50_setup(candles, symbol=None, next_candle_time=None, is_prepare=False):
+    """
+    Evaluates the exact 2-3 min M1 setup:
+    - EMA 20 vs EMA 50 clear separation
+    - ADX (14) between 25 and 40
+    - Pullback of 1-2 opposite candles touching EMA 20 without breaking EMA 50
+    - RSI (14) in range
+    - Trigger candle closed on the right side of EMA 20
+    """
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
     if symbol and next_candle_time is not None:
@@ -449,63 +425,173 @@ def evaluate_setup(candles, symbol=None, next_candle_time=None, is_prepare=False
         if not allowed:
             return None, reason
 
-    votes = {
-        "TREND_EMA": block_trend_ema(candles),
-        "SR_BOUNCE": block_sr_bounce(candles),
-        "RSI_FILTER": block_rsi_filter(candles),
-        "BB_EXTREME": block_bb_extreme(candles),
-        "WICK_CONFIRM": block_wick_confirm(candles),
-        "CANDLE_CLOSE": block_candle_close(candles),
-    }
+    closes = [c["close"] for c in candles]
+    ema20_s = compute_ema_series(closes, EMA_FAST_PERIOD)
+    ema50_s = compute_ema_series(closes, EMA_SLOW_PERIOD)
+    if not ema20_s or not ema50_s:
+        return None, "no_ema"
 
-    min_blocks = PREPARE_MIN_BLOCKS if is_prepare else FINAL_MIN_BLOCKS
-    min_conf = PREPARE_MIN_CONFIDENCE if is_prepare else FINAL_MIN_CONFIDENCE
+    n = min(len(ema20_s), len(ema50_s), len(candles))
+    bars = candles[-n:]
+    e20 = ema20_s[-n:]
+    e50 = ema50_s[-n:]
 
-    best = None
-    reasons = []
-    for direction in ("CALL", "PUT"):
-        opp_dir = "PUT" if direction == "CALL" else "CALL"
-        passed = sum(v == direction for v in votes.values())
-        opp = sum(v == opp_dir for v in votes.values())
-        if opp > MAX_OPPOSITE_BLOCKS:
-            reasons.append(f"{direction}:opp({opp})>{MAX_OPPOSITE_BLOCKS}")
-            continue
-        if REQUIRE_WICK_CONFIRM and votes.get("WICK_CONFIRM") != direction:
-            reasons.append(f"{direction}:no_wick")
-            continue
-        if passed < min_blocks:
-            reasons.append(f"{direction}:pass={passed}/{min_blocks}")
-            continue
-        conf = score_confidence(candles, direction, passed, opp, votes)
+    rsi = compute_rsi_last(closes, RSI_PERIOD)
+    adx = compute_adx_last(candles, ADX_PERIOD)
+    if rsi is None or adx is None:
+        return None, "no_rsi_or_adx"
+
+    if not (ADX_MIN < adx < ADX_MAX):
+        return None, f"adx={adx:.1f}_out_of_25_40"
+
+    last_bar = bars[-1]
+    last_e20 = e20[-1]
+    last_e50 = e50[-1]
+    if last_e50 <= 0 or last_e20 <= 0:
+        return None, "invalid_ema"
+
+    sep_ratio = abs(last_e20 - last_e50) / last_e50
+    if sep_ratio < MIN_EMA_SEPARATION_RATIO:
+        return None, "ema20_ema50_too_close"
+
+    # Check CALL setup
+    if last_e20 > last_e50 and is_green_candle(last_bar) and last_bar["close"] > last_e20:
+        if not (RSI_CALL_MIN <= rsi <= RSI_CALL_MAX):
+            return None, f"call_rsi={rsi:.1f}_out_of_45_60"
+
+        # Look back over prior candles for 1-2 red pullback candles touching EMA 20
+        prior_bars = bars[:-1]
+        prior_e20 = e20[:-1]
+        prior_e50 = e50[:-1]
+
+        pullback_count = 0
+        touched_ema20 = False
+        broke_ema50 = False
+
+        # Scan up to last 4 bars before trigger for the pullback leg
+        start_idx = max(0, len(prior_bars) - 4)
+        for idx in range(start_idx, len(prior_bars)):
+            b = prior_bars[idx]
+            b_e20 = prior_e20[idx]
+            b_e50 = prior_e50[idx]
+            if b["low"] <= b_e50 * (1.0 - EMA_TOUCH_TOLERANCE) or b["close"] < b_e50:
+                broke_ema50 = True
+                break
+            if is_red_candle(b):
+                pullback_count += 1
+                if b["high"] >= b_e20 * (1.0 - EMA_TOUCH_TOLERANCE) and b["low"] <= b_e20 * (1.0 + EMA_TOUCH_TOLERANCE):
+                    touched_ema20 = True
+
+        # Also allow last bar low to touch EMA 20 on bounce
+        if last_bar["low"] <= last_e20 * (1.0 + EMA_TOUCH_TOLERANCE):
+            touched_ema20 = True
+        if last_bar["low"] < last_e50 * (1.0 - EMA_TOUCH_TOLERANCE):
+            broke_ema50 = True
+
+        if broke_ema50:
+            return None, "call_broke_ema50"
+        if not (1 <= pullback_count <= MAX_PULLBACK_CANDLES + 1):
+            return None, f"call_pullback_count={pullback_count}"
+        if not touched_ema20:
+            return None, "call_no_ema20_touch"
+
+        # Confidence calculation based on ADX strength, EMA separation, RSI sweet spot, and candle body
+        adx_score = max(0.0, min(1.0, (adx - ADX_MIN) / (ADX_MAX - ADX_MIN)))
+        sep_score = max(0.0, min(1.0, sep_ratio / 0.0025))
+        rsi_center_dist = abs(rsi - 52.5) / 7.5
+        rsi_score = max(0.0, min(1.0, 1.0 - rsi_center_dist))
+        rng = max(1e-12, last_bar["high"] - last_bar["low"])
+        body_score = max(0.0, min(1.0, abs(last_bar["close"] - last_bar["open"]) / rng))
+
+        conf = 74.0 + (adx_score * 8.0) + (sep_score * 7.0) + (rsi_score * 5.0) + (body_score * 4.0)
+        conf = round(max(0.0, min(98.5, conf)), 1)
+
+        min_conf = PREPARE_MIN_CONFIDENCE if is_prepare else FINAL_MIN_CONFIDENCE
         if conf < min_conf:
-            reasons.append(f"{direction}:conf={conf:.1f}%<{min_conf:.1f}%")
-            continue
-        if best is None or (conf, passed) > (best["confidence"], best["passed_rules"]):
-            best = {
-                "direction": direction,
-                "confidence": conf,
-                "passed_rules": passed,
-                "total_rules": TOTAL_BLOCKS,
-                "ref_quote": candles[-1]["close"],
-                "votes": votes,
-            }
+            return None, f"call_conf={conf:.1f}%<{min_conf:.1f}%"
 
-    if not best:
-        return None, " | ".join(reasons) if reasons else "no_setup"
-    return best, f"{best['direction']} conf={best['confidence']:.1f}% ({best['passed_rules']}/{TOTAL_BLOCKS})"
+        return {
+            "direction": "CALL",
+            "confidence": conf,
+            "ref_quote": last_bar["close"],
+        }, f"CALL conf={conf:.1f}% adx={adx:.1f} rsi={rsi:.1f}"
+
+    # Check PUT setup
+    if last_e20 < last_e50 and is_red_candle(last_bar) and last_bar["close"] < last_e20:
+        if not (RSI_PUT_MIN <= rsi <= RSI_PUT_MAX):
+            return None, f"put_rsi={rsi:.1f}_out_of_40_55"
+
+        prior_bars = bars[:-1]
+        prior_e20 = e20[:-1]
+        prior_e50 = e50[:-1]
+
+        pullback_count = 0
+        touched_ema20 = False
+        broke_ema50 = False
+
+        start_idx = max(0, len(prior_bars) - 4)
+        for idx in range(start_idx, len(prior_bars)):
+            b = prior_bars[idx]
+            b_e20 = prior_e20[idx]
+            b_e50 = prior_e50[idx]
+            if b["high"] >= b_e50 * (1.0 + EMA_TOUCH_TOLERANCE) or b["close"] > b_e50:
+                broke_ema50 = True
+                break
+            if is_green_candle(b):
+                pullback_count += 1
+                if b["low"] <= b_e20 * (1.0 + EMA_TOUCH_TOLERANCE) and b["high"] >= b_e20 * (1.0 - EMA_TOUCH_TOLERANCE):
+                    touched_ema20 = True
+
+        if last_bar["high"] >= last_e20 * (1.0 - EMA_TOUCH_TOLERANCE):
+            touched_ema20 = True
+        if last_bar["high"] > last_e50 * (1.0 + EMA_TOUCH_TOLERANCE):
+            broke_ema50 = True
+
+        if broke_ema50:
+            return None, "put_broke_ema50"
+        if not (1 <= pullback_count <= MAX_PULLBACK_CANDLES + 1):
+            return None, f"put_pullback_count={pullback_count}"
+        if not touched_ema20:
+            return None, "put_no_ema20_touch"
+
+        adx_score = max(0.0, min(1.0, (adx - ADX_MIN) / (ADX_MAX - ADX_MIN)))
+        sep_score = max(0.0, min(1.0, sep_ratio / 0.0025))
+        rsi_center_dist = abs(rsi - 47.5) / 7.5
+        rsi_score = max(0.0, min(1.0, 1.0 - rsi_center_dist))
+        rng = max(1e-12, last_bar["high"] - last_bar["low"])
+        body_score = max(0.0, min(1.0, abs(last_bar["close"] - last_bar["open"]) / rng))
+
+        conf = 74.0 + (adx_score * 8.0) + (sep_score * 7.0) + (rsi_score * 5.0) + (body_score * 4.0)
+        conf = round(max(0.0, min(98.5, conf)), 1)
+
+        min_conf = PREPARE_MIN_CONFIDENCE if is_prepare else FINAL_MIN_CONFIDENCE
+        if conf < min_conf:
+            return None, f"put_conf={conf:.1f}%<{min_conf:.1f}%"
+
+        return {
+            "direction": "PUT",
+            "confidence": conf,
+            "ref_quote": last_bar["close"],
+        }, f"PUT conf={conf:.1f}% adx={adx:.1f} rsi={rsi:.1f}"
+
+    return None, "no_ema20_50_trigger"
 
 
 def score_pair(candles):
     if len(candles) < MIN_CANDLES:
         return 0.0
-    setup, _ = evaluate_setup(candles, is_prepare=True)
+    setup, _ = evaluate_ema20_50_setup(candles, is_prepare=True)
     if setup:
         return round(100.0 + setup["confidence"], 2)
-    votes = [
-        block_trend_ema(candles), block_sr_bounce(candles), block_rsi_filter(candles),
-        block_bb_extreme(candles), block_wick_confirm(candles), block_candle_close(candles),
-    ]
-    return round(20.0 + 10.0 * sum(v is not None for v in votes), 2)
+    closes = [c["close"] for c in candles]
+    e20 = compute_ema_series(closes, EMA_FAST_PERIOD)
+    e50 = compute_ema_series(closes, EMA_SLOW_PERIOD)
+    adx = compute_adx_last(candles, ADX_PERIOD)
+    if not e20 or not e50 or adx is None:
+        return 10.0
+    sep = abs(e20[-1] - e50[-1]) / max(1e-9, e50[-1])
+    adx_bonus = 25.0 if (ADX_MIN < adx < ADX_MAX) else 0.0
+    return round(30.0 + adx_bonus + min(35.0, sep * 15000.0), 2)
 
 
 # =====================================================
@@ -641,7 +727,7 @@ def run_stream(monitored, histories, current_bars, deadline):
             "signal_data": signal_data,
         }
         locked = None
-        log(f"FINAL {sym} {signal_data['direction']} conf={signal_data['confidence']:.1f}% next={entry_str}")
+        log(f"FINAL {sym} {signal_data['direction']} conf={signal_data['confidence']:.1f}% expiry={EXPIRATION_MINUTES}m next={entry_str}")
         return True
 
     log("Monitoring: " + ", ".join(symbols))
@@ -718,7 +804,7 @@ def run_stream(monitored, histories, current_bars, deadline):
                 histories.setdefault(sym, []).append(closed)
                 histories[sym] = histories[sym][-CANDLE_LIMIT:]
                 if locked and locked["symbol"] == sym and locked["bar_time"] == closed["time"]:
-                    sig, diag = evaluate_setup(histories[sym], sym, compute_entry_timestamp(closed["time"]), is_prepare=False)
+                    sig, diag = evaluate_ema20_50_setup(histories[sym], sym, compute_entry_timestamp(closed["time"]), is_prepare=False)
                     if sig:
                         if emit_final(sym, closed["time"], price, sig):
                             active_trade["entry_price"] = price
@@ -749,8 +835,8 @@ def run_stream(monitored, histories, current_bars, deadline):
                         if not (PREPARE_MIN_SEC <= s_left <= PREPARE_MAX_SEC):
                             continue
                         win = build_window(s_code, histories, c_bar)
-                        cand, _ = evaluate_setup(win, s_code, compute_entry_timestamp(c_bar["time"]), is_prepare=True)
-                        if cand and (best_prep is None or (cand["confidence"], cand["passed_rules"]) > (best_prep["confidence"], best_prep["passed_rules"])):
+                        cand, _ = evaluate_ema20_50_setup(win, s_code, compute_entry_timestamp(c_bar["time"]), is_prepare=True)
+                        if cand and (best_prep is None or cand["confidence"] > best_prep["confidence"]):
                             best_prep, best_sym, best_cur = cand, s_code, c_bar
                     if best_prep and best_sym and best_cur and can_send_pre_alert(best_sym, best_cur["time"], commit=False):
                         can_send_pre_alert(best_sym, best_cur["time"], commit=True)
@@ -765,7 +851,7 @@ def run_stream(monitored, histories, current_bars, deadline):
 
             if CONFIRM_MIN_SEC <= sec_left <= CONFIRM_MAX_SEC and not cur.get("final_verified"):
                 win = build_window(sym, histories, cur)
-                sig, diag = evaluate_setup(win, sym, compute_entry_timestamp(cur["time"]), is_prepare=False)
+                sig, diag = evaluate_ema20_50_setup(win, sym, compute_entry_timestamp(cur["time"]), is_prepare=False)
                 if sig:
                     cur["final_verified"] = True
                     emit_final(sym, cur["time"], price, sig)
@@ -781,7 +867,7 @@ def run_stream(monitored, histories, current_bars, deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | 60s")
+    log(f"{VERSION} starting | M1 | {EXPIRATION_MINUTES}m expiry")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing OTCHARTS_API_KEY, TELEGRAM_TOKEN, or TELEGRAM_CHAT_ID")
         sys.exit(1)
