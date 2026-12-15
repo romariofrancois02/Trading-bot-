@@ -44,7 +44,7 @@ EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
 RSI_MIN = 30.0
-RSI_MAX = 70.0
+RSI_MAX = 65.0
 
 # =====================================================
 # FOUR STRATEGIES
