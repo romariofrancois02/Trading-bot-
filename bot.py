@@ -26,7 +26,7 @@ EXPIRATION = 60
 
 MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
-MAX_WAIT_SECONDS = 360
+MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
@@ -66,9 +66,9 @@ LEVEL_TOUCH_TOLERANCE = 0.0015
 # =====================================================
 
 PRE_ALERT_MAX = 20.0
-PRE_ALERT_MIN = 6.0
+PRE_ALERT_MIN = 10.0
 
-CONFIRM_WINDOW_MAX = 3.0
+CONFIRM_WINDOW_MAX = 2.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # =====================================================
