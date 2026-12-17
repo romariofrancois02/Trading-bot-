@@ -61,17 +61,17 @@ EMA_FAST_PERIOD = 20
 EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
-RSI_MIN = 40.0
-RSI_MAX = 60.0
+RSI_MIN = 35.0
+RSI_MAX = 65.0
 
 # =====================================================
 # PRE-ALERT / CONFIRMATION
 # =====================================================
 
 PRE_ALERT_MAX = 20.0
-PRE_ALERT_MIN = 6.0
+PRE_ALERT_MIN = 10.0
 
-CONFIRM_WINDOW_MAX = 3.0
+CONFIRM_WINDOW_MAX = 2.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # =====================================================
