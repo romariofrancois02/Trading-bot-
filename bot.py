@@ -11,26 +11,26 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — EMA 9/20/50 + RSI 14 + 5 STRATEGIES
-# M1 | EXPIRATION 60s | OTC
+# ROMARIO PRO — EMA 20/50 + RSI 14 + 4 STRATEGIES
+# TIMEFRAME 30S | EXPIRATION 30S | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA RSI"
+VERSION = "ROMARIO PRO 30S EMA RSI"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 
-TIMEFRAME = 60
-EXPIRATION = 60
+TIMEFRAME = 30
+EXPIRATION = 30
 
 MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
-MAX_WAIT_SECONDS = 580
+MAX_WAIT_SECONDS = 360
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 180
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
@@ -39,25 +39,23 @@ MIN_CANDLES = 122
 # EMA / RSI FILTER
 # =====================================================
 
-EMA_FAST_PERIOD = 9
-EMA_MID_PERIOD = 20
+EMA_FAST_PERIOD = 20
 EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
-RSI_MIN = 33.0
-RSI_MAX = 66.0
+RSI_MIN = 40.0
+RSI_MAX = 60.0
 
 # =====================================================
-# FIVE STRATEGIES
+# FOUR STRATEGIES
 # =====================================================
 
-MIN_STRATEGIES_PASS = 2
+MIN_STRATEGIES_PASS = 3
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 
 POC30_PERIOD = 30
-POC60_PERIOD = 60
 POC120_PERIOD = 120
 POC_BINS = 24
 
@@ -70,8 +68,8 @@ LEVEL_TOUCH_TOLERANCE = 0.0015
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
 
-CONFIRM_WINDOW_MAX = 3.0
-CONFIRM_WINDOW_MIN = 0.0
+# Final confirmation happens AFTER the candle closes.
+# The next candle's first tick is used for the final signal.
 
 # =====================================================
 # PAIR FILTERING
@@ -395,7 +393,7 @@ def send_pre_signal_pair_alert(
     msg = (
         f"⚡ PREPARE {direction}: "
         f"{format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon.\n"
+        f"⏳ Siyal final ap tann bouji a fèmen.\n"
         f"Antre prevwa: {entry_time_str} UTC-5"
         f" | {int(max(1, sec_left))}s rete"
     )
@@ -407,7 +405,7 @@ def send_cancelled_pair_alert(symbol, direction):
 
     return send_telegram_fn(
         f"❌ ANILE: {format_display_pair(symbol)} "
-        f"({direction}) — kondisyon yo pa konfime."
+        f"({direction}) — bouji a pa konfime kondisyon yo."
     )
 
 
@@ -442,15 +440,14 @@ def format_signal_message(
         f"{format_display_pair(pair)} "
         f"(Payout: {payout:.0f}%)\n"
         f"📊 Estrateji dakò: "
-        f"{signal_data['passed_rules']}/5\n"
+        f"{signal_data['passed_rules']}/4\n"
         f"🧭 {vote_text}\n"
-        f"📈 EMA9: {format_price(signal_data['ema9'])}\n"
         f"📈 EMA20: {format_price(signal_data['ema20'])}\n"
         f"📉 EMA50: {format_price(signal_data['ema50'])}\n"
         f"📊 RSI14: {signal_data['rsi14']:.2f}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} "
-        f"(60s | UTC-5)\n"
+        f"(30s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
     )
 
@@ -488,7 +485,7 @@ def handle_trade_result(
 
 
 # =====================================================
-# EMA CALCULATION
+# EMA 20 / EMA 50
 # =====================================================
 
 def calculate_ema(values, period):
@@ -558,21 +555,16 @@ def calculate_rsi(candles, period=14):
 
 
 # =====================================================
-# EMA 9 / 20 / 50 + RSI CONFIRMATION
+# EMA / RSI CONFIRMATION
 # =====================================================
 
 def ema_rsi_confirmation(candles, direction):
 
     closes = [c["close"] for c in candles]
 
-    ema9 = calculate_ema(
-        closes,
-        EMA_FAST_PERIOD
-    )
-
     ema20 = calculate_ema(
         closes,
-        EMA_MID_PERIOD
+        EMA_FAST_PERIOD
     )
 
     ema50 = calculate_ema(
@@ -585,38 +577,23 @@ def ema_rsi_confirmation(candles, direction):
         RSI_PERIOD
     )
 
-    if (
-        ema9 is None
-        or ema20 is None
-        or ema50 is None
-        or rsi is None
-    ):
+    if ema20 is None or ema50 is None or rsi is None:
 
-        return False, ema9, ema20, ema50, rsi
-
-    # RSI MUST BE BETWEEN 40 AND 60
+        return False, ema20, ema50, rsi
 
     if not RSI_MIN <= rsi <= RSI_MAX:
 
-        return False, ema9, ema20, ema50, rsi
+        return False, ema20, ema50, rsi
 
-    # CALL: EMA9 > EMA20 > EMA50
+    if direction == "CALL" and ema20 <= ema50:
 
-    if direction == "CALL":
+        return False, ema20, ema50, rsi
 
-        if not (ema9 > ema20 > ema50):
+    if direction == "PUT" and ema20 >= ema50:
 
-            return False, ema9, ema20, ema50, rsi
+        return False, ema20, ema50, rsi
 
-    # PUT: EMA9 < EMA20 < EMA50
-
-    elif direction == "PUT":
-
-        if not (ema9 < ema20 < ema50):
-
-            return False, ema9, ema20, ema50, rsi
-
-    return True, ema9, ema20, ema50, rsi
+    return True, ema20, ema50, rsi
 
 
 # =====================================================
@@ -752,7 +729,7 @@ def levels_plus_signal(candles):
 
 
 # =====================================================
-# STRATEGIES 3, 4 & 5 — POC 30 / 60 / 120
+# STRATEGIES 3 & 4 — POC 30 / POC 120
 # =====================================================
 
 def calculate_poc(candles, period):
@@ -853,14 +830,6 @@ def poc30_signal(candles):
     )
 
 
-def poc60_signal(candles):
-
-    return poc_signal(
-        candles,
-        POC60_PERIOD
-    )
-
-
 def poc120_signal(candles):
 
     return poc_signal(
@@ -895,8 +864,6 @@ def evaluate_candles_pullback(
 
             return None, reason
 
-    # FIVE STRATEGIES
-
     votes = {
 
         "AUTO_CHART": auto_chart_signal(candles),
@@ -904,8 +871,6 @@ def evaluate_candles_pullback(
         "LEVELS_PLUS": levels_plus_signal(candles),
 
         "POC_30": poc30_signal(candles),
-
-        "POC_60": poc60_signal(candles),
 
         "POC_120": poc120_signal(candles)
 
@@ -946,11 +911,7 @@ def evaluate_candles_pullback(
             f"CALL={call_votes} PUT={put_votes}"
         )
 
-    # =================================================
-    # EMA 9 / 20 / 50 + RSI 14 FILTER
-    # =================================================
-
-    confirmed, ema9, ema20, ema50, rsi = ema_rsi_confirmation(
+    confirmed, ema20, ema50, rsi = ema_rsi_confirmation(
         candles,
         direction
     )
@@ -960,7 +921,6 @@ def evaluate_candles_pullback(
         return None, (
             f"EMA_RSI_FILTER_FAILED | "
             f"Direction={direction} | "
-            f"EMA9={ema9} | "
             f"EMA20={ema20} | "
             f"EMA50={ema50} | "
             f"RSI14={rsi}"
@@ -972,19 +932,17 @@ def evaluate_candles_pullback(
 
         "direction": direction,
 
-        "win_prob": int(passed / 5 * 100),
+        "win_prob": int(passed / 4 * 100),
 
         "passed_rules": passed,
 
-        "total_rules": 5,
+        "total_rules": 4,
 
         "ref_quote": last["close"],
 
         "candle_time": last["time"],
 
         "votes": votes,
-
-        "ema9": ema9,
 
         "ema20": ema20,
 
@@ -994,8 +952,7 @@ def evaluate_candles_pullback(
 
     }, (
         f"VALID_{direction} | "
-        f"votes={passed}/5 | "
-        f"EMA9={format_price(ema9)} | "
+        f"votes={passed}/4 | "
         f"EMA20={format_price(ema20)} | "
         f"EMA50={format_price(ema50)} | "
         f"RSI14={rsi:.2f}"
@@ -1020,12 +977,11 @@ def score_setup_quality(candles):
         auto_chart_signal(candles),
         levels_plus_signal(candles),
         poc30_signal(candles),
-        poc60_signal(candles),
         poc120_signal(candles)
     ]
 
     return round(
-        20.0 + 16.0 * sum(
+        20.0 + 20.0 * sum(
             v is not None for v in votes
         ),
         2
@@ -1377,7 +1333,7 @@ def run_live_stream(
     event_name = ""
 
     # ---------------------------------------------
-    # FINAL SIGNAL
+    # FINAL SIGNAL — ONLY AFTER CANDLE CLOSES
     # ---------------------------------------------
 
     def emit_final_signal(
@@ -1451,7 +1407,7 @@ def run_live_stream(
 
             "expiry_time": entry_ts + EXPIRATION,
 
-            "entry_price": None,
+            "entry_price": quote,
 
             "last_price": quote
 
@@ -1462,7 +1418,7 @@ def run_live_stream(
         log(
             f"{sym}: FINAL "
             f"{signal_data['direction']} "
-            f"{signal_data['passed_rules']}/5; "
+            f"{signal_data['passed_rules']}/4; "
             f"next candle {entry_str}"
         )
 
@@ -1700,6 +1656,7 @@ def run_live_stream(
 
             if bucket > current["time"]:
 
+                # Previous candle is now CLOSED.
                 closed_bar = dict(current)
 
                 histories.setdefault(
@@ -1712,7 +1669,7 @@ def run_live_stream(
                 ]
 
                 # ---------------------------------
-                # PRE-ALERT FINAL RECHECK
+                # FINAL RECHECK AFTER CANDLE CLOSE
                 # ---------------------------------
 
                 if (
@@ -1731,11 +1688,13 @@ def run_live_stream(
 
                     if signal:
 
+                        # Signal uses the completed candle.
+                        # The first tick of the new candle is the entry quote.
                         if emit_final_signal(
                             symbol,
                             closed_bar["time"],
                             price,
-                            1,
+                            0,
                             signal
                         ):
 
@@ -1863,62 +1822,6 @@ def run_live_stream(
 
                 continue
 
-            # -------------------------------------
-            # FINAL CONFIRMATION WINDOW
-            # -------------------------------------
-
-            if (
-                CONFIRM_WINDOW_MIN <= seconds_left <= CONFIRM_WINDOW_MAX
-                and not current.get("final_verified")
-            ):
-
-                window = build_live_window(
-                    symbol,
-                    histories,
-                    current
-                )
-
-                signal, diag = evaluate_candles_pullback(
-                    window,
-                    symbol,
-                    compute_entry_timestamp(
-                        current["time"]
-                    )
-                )
-
-                if signal:
-
-                    current["final_verified"] = True
-
-                    emit_final_signal(
-                        symbol,
-                        current["time"],
-                        price,
-                        seconds_left,
-                        signal
-                    )
-
-                elif seconds_left <= 1.0:
-
-                    current["final_verified"] = True
-
-                    if (
-                        locked_order
-                        and locked_order["symbol"] == symbol
-                    ):
-
-                        log(
-                            f"{symbol}: final check failed: "
-                            f"{diag}"
-                        )
-
-                        send_cancelled_pair_alert(
-                            symbol,
-                            locked_order["direction"]
-                        )
-
-                        locked_order = None
-
     finally:
 
         response.close()
@@ -1975,9 +1878,9 @@ def main():
 
     log(
         f"{VERSION} starting | "
-        f"M1 | expiry 60s | "
-        f"5 strategies | "
-        f"EMA9/20/50 | RSI14 40-60 | "
+        f"TIMEFRAME 30s | expiry 30s | "
+        f"4 strategies | "
+        f"EMA20/50 | RSI14 40-60 | "
         f"min payout {MIN_PAYOUT:.0f}%"
     )
 
