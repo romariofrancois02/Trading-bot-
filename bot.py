@@ -30,7 +30,7 @@ MAX_WAIT_SECONDS = 360
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 180
+RESCAN_INTERVAL = 90
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
@@ -43,14 +43,14 @@ EMA_FAST_PERIOD = 20
 EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
-RSI_MIN = 40.0
-RSI_MAX = 60.0
+RSI_MIN = 34.0
+RSI_MAX = 66.0
 
 # =====================================================
 # FOUR STRATEGIES
 # =====================================================
 
-MIN_STRATEGIES_PASS = 3
+MIN_STRATEGIES_PASS = 2
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -65,8 +65,8 @@ LEVEL_TOUCH_TOLERANCE = 0.0015
 # PRE-ALERT / CONFIRMATION
 # =====================================================
 
-PRE_ALERT_MAX = 20.0
-PRE_ALERT_MIN = 6.0
+PRE_ALERT_MAX = 6.0
+PRE_ALERT_MIN = 3.0
 
 # Final confirmation happens AFTER the candle closes.
 # The next candle's first tick is used for the final signal.
