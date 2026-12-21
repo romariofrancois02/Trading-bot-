@@ -10,12 +10,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — EMA 9/20/50 + RSI 14 + 6 STRATEGIES
+# ROMARIO PRO — EMA 9/20/50 + RSI 14 + 2/4 STRATEGIES
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA 9/20/50 RSI 6STRAT"
+VERSION = "ROMARIO PRO EMA 9/20/50 RSI 2/4"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -25,11 +25,11 @@ EXPIRATION = 60
 
 MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
-MAX_WAIT_SECONDS = 580
+MAX_WAIT_SECONDS = 360
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 120
+RESCAN_INTERVAL = 180
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
@@ -43,19 +43,19 @@ EMA_MID_PERIOD = 20
 EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
-RSI_MIN = 35.0
-RSI_MAX = 65.0
+RSI_MIN = 45.0
+RSI_MAX = 55.0
 
 MAX_OPPOSITE_WICK_RATIO = 0.35
 MAX_EMA9_STRETCH_PCT = 0.0025
 MIN_CONFIRM_HITS = 2
 
 # =====================================================
-# SIX STRATEGIES (4/6 REQUIRED)
+# FOUR ACTIVE STRATEGIES (2/4 REQUIRED)
 # =====================================================
 
-TOTAL_STRATEGIES = 6
-MIN_STRATEGIES_PASS = 4
+TOTAL_STRATEGIES = 4
+MIN_STRATEGIES_PASS = 2
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -67,8 +67,8 @@ POC_BINS = 24
 LEVEL_TOUCH_TOLERANCE = 0.0015
 
 SWEEP_LOOKBACK = 15
-SWEEP_MIN_PIERCE_PCT = 0.0003
-SWEEP_WICK_RATIO = 0.45
+SWEEP_MIN_PIERCE_PCT = 0.00025
+SWEEP_WICK_RATIO = 0.40
 
 STOCH_K_PERIOD = 5
 STOCH_SMOOTH_K = 3
@@ -152,7 +152,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA9-20-50-6Strat/2.3",
+            "User-Agent": "RomarioPro-EMA9-20-50-2of4/2.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -304,7 +304,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + 6 strat).\n"
+        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + 2/4).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -496,9 +496,8 @@ def ema_rsi_confirmation(candles, direction):
 # =====================================================
 
 def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=1):
-    # Baz estrateji sou 6 (4/6, 5/6, 6/6)
     ratio = passed_rules / float(TOTAL_STRATEGIES)
-    strategy_score = 46.0 + (ratio * 24.0)
+    strategy_score = 48.0 + (ratio * 22.0)
 
     denom = max(abs(ema50), 1e-9)
     spread = (abs(ema9 - ema20) + abs(ema20 - ema50)) / denom
@@ -513,9 +512,9 @@ def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, candle_qua
     prob = strategy_score + ema_score + rsi_score + candle_score + confirm_bonus
     prob_int = int(max(55, min(95, round(prob))))
 
-    if prob_int >= 86:
+    if prob_int >= 85:
         grade = "GOOD SIGNAL (A+)"
-    elif prob_int >= 79:
+    elif prob_int >= 78:
         grade = "GOOD SIGNAL (A)"
     else:
         grade = "MODERATE (B)"
@@ -524,195 +523,43 @@ def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, candle_qua
 
 
 # =====================================================
-# STRATEGY 1 — AUTO CHART
-# =====================================================
-
-def candle_direction(candle):
-    if candle["close"] > candle["open"]:
-        return 1
-    if candle["close"] < candle["open"]:
-        return -1
-    return 0
-
-
-def auto_chart_signal(candles):
-    if len(candles) < AUTO_CHART_LOOKBACK:
-        return None
-
-    w = candles[-AUTO_CHART_LOOKBACK:]
-    highs = [c["high"] for c in w]
-    lows = [c["low"] for c in w]
-
-    first_high = max(highs[:6])
-    last_high = max(highs[-6:])
-    first_low = min(lows[:6])
-    last_low = min(lows[-6:])
-
-    up_count = sum(candle_direction(c) == 1 for c in w[-5:])
-    down_count = sum(candle_direction(c) == -1 for c in w[-5:])
-
-    if (
-        last_high > first_high
-        and last_low > first_low
-        and up_count >= 3
-        and w[-1]["close"] > w[-5]["close"]
-    ):
-        return "CALL"
-
-    if (
-        last_high < first_high
-        and last_low < first_low
-        and down_count >= 3
-        and w[-1]["close"] < w[-5]["close"]
-    ):
-        return "PUT"
-
-    return None
-
-
-# =====================================================
-# STRATEGY 2 — LEVELS+
-# =====================================================
-
-def levels_plus_signal(candles):
-    if len(candles) < LEVELS_LOOKBACK + 2:
-        return None
-
-    w = candles[-(LEVELS_LOOKBACK + 1):-1]
-    support = min(c["low"] for c in w)
-    resistance = max(c["high"] for c in w)
-
-    prev = candles[-2]
-    last = candles[-1]
-    rng = last["high"] - last["low"]
-
-    if rng <= 0:
-        return None
-
-    lower_wick = min(last["open"], last["close"]) - last["low"]
-    upper_wick = last["high"] - max(last["open"], last["close"])
-
-    near_support = last["low"] <= support * (1 + LEVEL_TOUCH_TOLERANCE)
-    near_resistance = last["high"] >= resistance * (1 - LEVEL_TOUCH_TOLERANCE)
-
-    if (
-        near_support
-        and last["close"] > support
-        and last["close"] > last["open"]
-        and lower_wick / rng >= 0.30
-        and prev["close"] <= prev["open"]
-    ):
-        return "CALL"
-
-    if (
-        near_resistance
-        and last["close"] < resistance
-        and last["close"] < last["open"]
-        and upper_wick / rng >= 0.30
-        and prev["close"] >= prev["open"]
-    ):
-        return "PUT"
-
-    return None
-
-
-# =====================================================
-# STRATEGIES 3 & 4 — POC 30 / POC 120
-# =====================================================
-
-def calculate_poc(candles, period):
-    if len(candles) < period:
-        return None
-
-    w = candles[-period:]
-    low = min(c["low"] for c in w)
-    high = max(c["high"] for c in w)
-
-    if high <= low:
-        return None
-
-    step = (high - low) / POC_BINS
-    bins = [0.0] * POC_BINS
-
-    for c in w:
-        typical = (c["high"] + c["low"] + c["close"]) / 3.0
-        idx = max(0, min(POC_BINS - 1, int((typical - low) / step)))
-        try:
-            volume = float(c.get("volume", 1.0) or 1.0)
-        except (TypeError, ValueError):
-            volume = 1.0
-        bins[idx] += max(0.0, volume)
-
-    if max(bins) <= 0:
-        return None
-
-    idx = bins.index(max(bins))
-    return low + (idx + 0.5) * step
-
-
-def poc_signal(candles, period):
-    if len(candles) < period + 1:
-        return None
-
-    poc = calculate_poc(candles[:-1], period)
-    if poc is None:
-        return None
-
-    prev = candles[-2]
-    last = candles[-1]
-
-    if prev["close"] < poc and last["close"] > poc and last["close"] > last["open"]:
-        return "CALL"
-
-    if prev["close"] > poc and last["close"] < poc and last["close"] < last["open"]:
-        return "PUT"
-
-    return None
-
-
-def poc30_signal(candles):
-    return poc_signal(candles, POC30_PERIOD)
-
-
-def poc120_signal(candles):
-    return poc_signal(candles, POC120_PERIOD)
-
-
-# =====================================================
-# STRATEGY 5 — LIQUIDITY SWEEP WICK (TRAP)
+# STRATEGY A — LIQUIDITY SWEEP WICK (DIFERAN)
 # =====================================================
 
 def liquidity_sweep_signal(candles):
-    if len(candles) < SWEEP_LOOKBACK + 1:
+    if len(candles) < SWEEP_LOOKBACK + 2:
         return None
 
     w = candles[-(SWEEP_LOOKBACK + 1):-1]
     swing_low = min(c["low"] for c in w)
     swing_high = max(c["high"] for c in w)
+    avg_rng = sum((c["high"] - c["low"]) for c in w) / len(w)
 
     last = candles[-1]
     rng = last["high"] - last["low"]
-    if rng <= 0:
+    if rng <= 0 or avg_rng <= 0:
         return None
 
     lower_wick = min(last["open"], last["close"]) - last["low"]
     upper_wick = last["high"] - max(last["open"], last["close"])
 
-    # Sweep anba swing low + rejeksyon fò pou monte (CALL)
+    # Sweep anba swing low + mèch pi gwo pase mwayèn bouji yo + fèmen anwo swing low
     if (
         last["low"] < swing_low * (1.0 - SWEEP_MIN_PIERCE_PCT)
+        and lower_wick >= avg_rng * 0.65
+        and (lower_wick / rng) >= SWEEP_WICK_RATIO
         and last["close"] > swing_low
         and last["close"] > last["open"]
-        and (lower_wick / rng) >= SWEEP_WICK_RATIO
     ):
         return "CALL"
 
-    # Sweep anwo swing high + rejeksyon fò pou desann (PUT)
+    # Sweep anwo swing high + mèch pi gwo pase mwayèn bouji yo + fèmen anba swing high
     if (
         last["high"] > swing_high * (1.0 + SWEEP_MIN_PIERCE_PCT)
+        and upper_wick >= avg_rng * 0.65
+        and (upper_wick / rng) >= SWEEP_WICK_RATIO
         and last["close"] < swing_high
         and last["close"] < last["open"]
-        and (upper_wick / rng) >= SWEEP_WICK_RATIO
     ):
         return "PUT"
 
@@ -720,7 +567,7 @@ def liquidity_sweep_signal(candles):
 
 
 # =====================================================
-# STRATEGY 6 — STOCHASTIC (5, 3, 3) CROSS (TIMING)
+# STRATEGY B — STOCHASTIC (5, 3, 3) CROSS (DIFERAN)
 # =====================================================
 
 def calculate_stochastic_5_3_3(candles):
@@ -737,34 +584,28 @@ def calculate_stochastic_5_3_3(candles):
         if denom <= 0:
             raw_k.append(50.0)
         else:
-            k_val = ((candles[i]["close"] - lowest_low) / denom) * 100.0
-            raw_k.append(k_val)
+            raw_k.append(((candles[i]["close"] - lowest_low) / denom) * 100.0)
 
     if len(raw_k) < STOCH_SMOOTH_K:
         return None
 
-    k_smooth = []
-    for i in range(STOCH_SMOOTH_K - 1, len(raw_k)):
-        seg = raw_k[i - STOCH_SMOOTH_K + 1:i + 1]
-        k_smooth.append(sum(seg) / STOCH_SMOOTH_K)
+    k_smooth = [
+        sum(raw_k[i - STOCH_SMOOTH_K + 1:i + 1]) / STOCH_SMOOTH_K
+        for i in range(STOCH_SMOOTH_K - 1, len(raw_k))
+    ]
 
     if len(k_smooth) < STOCH_D_PERIOD + 1:
         return None
 
-    d_line = []
-    for i in range(STOCH_D_PERIOD - 1, len(k_smooth)):
-        seg = k_smooth[i - STOCH_D_PERIOD + 1:i + 1]
-        d_line.append(sum(seg) / STOCH_D_PERIOD)
+    d_line = [
+        sum(k_smooth[i - STOCH_D_PERIOD + 1:i + 1]) / STOCH_D_PERIOD
+        for i in range(STOCH_D_PERIOD - 1, len(k_smooth))
+    ]
 
     if len(d_line) < 2:
         return None
 
-    prev_k = k_smooth[-2]
-    curr_k = k_smooth[-1]
-    prev_d = d_line[-2]
-    curr_d = d_line[-1]
-
-    return prev_k, curr_k, prev_d, curr_d
+    return k_smooth[-2], k_smooth[-1], d_line[-2], d_line[-1]
 
 
 def stochastic_cross_signal(candles):
@@ -774,17 +615,19 @@ def stochastic_cross_signal(candles):
 
     prev_k, curr_k, prev_d, curr_d = res
 
-    if prev_k <= prev_d and curr_k > curr_d and curr_k < 80.0:
+    # Kwazman %K > %D ki sot nan zòn ba (< 30) oswa rejè anba 75
+    if prev_k <= prev_d and curr_k > curr_d and (prev_k < 30.0 or curr_k < 75.0):
         return "CALL"
 
-    if prev_k >= prev_d and curr_k < curr_d and curr_k > 20.0:
+    # Kwazman %K < %D ki sot nan zòn wo (> 70) oswa rejè anwo 25
+    if prev_k >= prev_d and curr_k < curr_d and (prev_k > 70.0 or curr_k > 25.0):
         return "PUT"
 
     return None
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (4/6)
+# MAIN SIGNAL EVALUATION (2/4)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -797,12 +640,10 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
             return None, reason
 
     votes = {
-        "AUTO_CHART": auto_chart_signal(candles),
-        "LEVELS_PLUS": levels_plus_signal(candles),
-        "POC_30": poc30_signal(candles),
-        "POC_120": poc120_signal(candles),
         "LIQUIDITY_SWEEP": liquidity_sweep_signal(candles),
         "STOCH_5_3_3": stochastic_cross_signal(candles),
+        "LEVELS_PLUS": levels_plus_signal(candles),
+        "POC_30": poc30_signal(candles),
     }
 
     call_votes = sum(v == "CALL" for v in votes.values())
@@ -854,6 +695,102 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
 
 
 # =====================================================
+# LEVELS+ & POC 30 (KITE JAN LI YE A)
+# =====================================================
+
+def levels_plus_signal(candles):
+    if len(candles) < LEVELS_LOOKBACK + 2:
+        return None
+
+    w = candles[-(LEVELS_LOOKBACK + 1):-1]
+    support = min(c["low"] for c in w)
+    resistance = max(c["high"] for c in w)
+
+    prev = candles[-2]
+    last = candles[-1]
+    rng = last["high"] - last["low"]
+
+    if rng <= 0:
+        return None
+
+    lower_wick = min(last["open"], last["close"]) - last["low"]
+    upper_wick = last["high"] - max(last["open"], last["close"])
+
+    near_support = last["low"] <= support * (1 + LEVEL_TOUCH_TOLERANCE)
+    near_resistance = last["high"] >= resistance * (1 - LEVEL_TOUCH_TOLERANCE)
+
+    if (
+        near_support
+        and last["close"] > support
+        and last["close"] > last["open"]
+        and lower_wick / rng >= 0.30
+        and prev["close"] <= prev["open"]
+    ):
+        return "CALL"
+
+    if (
+        near_resistance
+        and last["close"] < resistance
+        and last["close"] < last["open"]
+        and upper_wick / rng >= 0.30
+        and prev["close"] >= prev["open"]
+    ):
+        return "PUT"
+
+    return None
+
+
+def calculate_poc(candles, period):
+    if len(candles) < period:
+        return None
+
+    w = candles[-period:]
+    low = min(c["low"] for c in w)
+    high = max(c["high"] for c in w)
+
+    if high <= low:
+        return None
+
+    step = (high - low) / POC_BINS
+    bins = [0.0] * POC_BINS
+
+    for c in w:
+        typical = (c["high"] + c["low"] + c["close"]) / 3.0
+        idx = max(0, min(POC_BINS - 1, int((typical - low) / step)))
+        try:
+            volume = float(c.get("volume", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            volume = 1.0
+        bins[idx] += max(0.0, volume)
+
+    if max(bins) <= 0:
+        return None
+
+    idx = bins.index(max(bins))
+    return low + (idx + 0.5) * step
+
+
+def poc30_signal(candles):
+    if len(candles) < POC30_PERIOD + 1:
+        return None
+
+    poc = calculate_poc(candles[:-1], POC30_PERIOD)
+    if poc is None:
+        return None
+
+    prev = candles[-2]
+    last = candles[-1]
+
+    if prev["close"] < poc and last["close"] > poc and last["close"] > last["open"]:
+        return "CALL"
+
+    if prev["close"] > poc and last["close"] < poc and last["close"] < last["open"]:
+        return "PUT"
+
+    return None
+
+
+# =====================================================
 # SETUP QUALITY
 # =====================================================
 
@@ -866,15 +803,13 @@ def score_setup_quality(candles):
         return 100.0
 
     votes = [
-        auto_chart_signal(candles),
-        levels_plus_signal(candles),
-        poc30_signal(candles),
-        poc120_signal(candles),
         liquidity_sweep_signal(candles),
         stochastic_cross_signal(candles),
+        levels_plus_signal(candles),
+        poc30_signal(candles),
     ]
 
-    return round(16.0 + 14.0 * sum(v is not None for v in votes), 2)
+    return round(20.0 + 20.0 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
