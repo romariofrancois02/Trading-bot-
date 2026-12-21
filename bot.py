@@ -25,11 +25,11 @@ EXPIRATION = 60
 
 MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
-MAX_WAIT_SECONDS = 580
+MAX_WAIT_SECONDS = 360
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 120
+RESCAN_INTERVAL = 180
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
@@ -43,8 +43,8 @@ EMA_MID_PERIOD = 20
 EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
-RSI_MIN = 36.0
-RSI_MAX = 65.0
+RSI_MIN = 45.0
+RSI_MAX = 55.0
 
 MAX_OPPOSITE_WICK_RATIO = 0.35
 MAX_EMA9_STRETCH_PCT = 0.0025
@@ -78,7 +78,7 @@ STOCH_D_PERIOD = 3
 # PRE-ALERT / CONFIRMATION
 # =====================================================
 
-PRE_ALERT_MAX = 15.0
+PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 6.0
 
 CONFIRM_WINDOW_MAX = 3.0
@@ -152,7 +152,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA9-20-50-2of4/2.5",
+            "User-Agent": "RomarioPro-EMA9-20-50-2of4/2.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -304,7 +304,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Prepare pou antre — pa fè anyen sou PREPARE la ankò.\n"
+        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + 2/4).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -543,6 +543,7 @@ def liquidity_sweep_signal(candles):
     lower_wick = min(last["open"], last["close"]) - last["low"]
     upper_wick = last["high"] - max(last["open"], last["close"])
 
+    # Sweep anba swing low + mèch pi gwo pase mwayèn bouji yo + fèmen anwo swing low
     if (
         last["low"] < swing_low * (1.0 - SWEEP_MIN_PIERCE_PCT)
         and lower_wick >= avg_rng * 0.65
@@ -552,6 +553,7 @@ def liquidity_sweep_signal(candles):
     ):
         return "CALL"
 
+    # Sweep anwo swing high + mèch pi gwo pase mwayèn bouji yo + fèmen anba swing high
     if (
         last["high"] > swing_high * (1.0 + SWEEP_MIN_PIERCE_PCT)
         and upper_wick >= avg_rng * 0.65
@@ -613,13 +615,83 @@ def stochastic_cross_signal(candles):
 
     prev_k, curr_k, prev_d, curr_d = res
 
+    # Kwazman %K > %D ki sot nan zòn ba (< 30) oswa rejè anba 75
     if prev_k <= prev_d and curr_k > curr_d and (prev_k < 30.0 or curr_k < 75.0):
         return "CALL"
 
+    # Kwazman %K < %D ki sot nan zòn wo (> 70) oswa rejè anwo 25
     if prev_k >= prev_d and curr_k < curr_d and (prev_k > 70.0 or curr_k > 25.0):
         return "PUT"
 
     return None
+
+
+# =====================================================
+# MAIN SIGNAL EVALUATION (2/4)
+# =====================================================
+
+def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
+    if len(candles) < MIN_CANDLES:
+        return None, "not_enough_candles"
+
+    if symbol and next_candle_time is not None:
+        allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
+        if not allowed:
+            return None, reason
+
+    votes = {
+        "LIQUIDITY_SWEEP": liquidity_sweep_signal(candles),
+        "STOCH_5_3_3": stochastic_cross_signal(candles),
+        "LEVELS_PLUS": levels_plus_signal(candles),
+        "POC_30": poc30_signal(candles),
+    }
+
+    call_votes = sum(v == "CALL" for v in votes.values())
+    put_votes = sum(v == "PUT" for v in votes.values())
+
+    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
+        direction = "CALL"
+        passed = call_votes
+    elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
+        direction = "PUT"
+        passed = put_votes
+    else:
+        return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
+
+    confirmed, ema9, ema20, ema50, rsi, filter_reason, candle_quality = ema_rsi_confirmation(
+        candles, direction
+    )
+
+    if not confirmed:
+        return None, (
+            f"EMA_RSI_FILTER_FAILED ({filter_reason}) | "
+            f"Dir={direction} | EMA9={ema9} | EMA20={ema20} | EMA50={ema50} | RSI14={rsi}"
+        )
+
+    win_prob, signal_grade = compute_estimated_win_prob(
+        passed, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=confirm_hits
+    )
+
+    last = candles[-1]
+
+    return {
+        "direction": direction,
+        "win_prob": win_prob,
+        "signal_grade": signal_grade,
+        "passed_rules": passed,
+        "total_rules": TOTAL_STRATEGIES,
+        "ref_quote": last["close"],
+        "candle_time": last["time"],
+        "votes": votes,
+        "ema9": ema9,
+        "ema20": ema20,
+        "ema50": ema50,
+        "rsi14": rsi,
+    }, (
+        f"VALID_{direction} | win={win_prob}% ({signal_grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
+        f"EMA9={format_price(ema9)} | EMA20={format_price(ema20)} | "
+        f"EMA50={format_price(ema50)} | RSI14={rsi:.2f}"
+    )
 
 
 # =====================================================
@@ -716,105 +788,6 @@ def poc30_signal(candles):
         return "PUT"
 
     return None
-
-
-# =====================================================
-# PRE-ALERT CHECK (TOUJOU VOYE PREPARE SOU 2/4)
-# =====================================================
-
-def evaluate_prepare_setup(candles, symbol=None, next_candle_time=None):
-    if len(candles) < MIN_CANDLES:
-        return None, "not_enough_candles"
-
-    if symbol and next_candle_time is not None:
-        allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
-        if not allowed:
-            return None, reason
-
-    votes = {
-        "LIQUIDITY_SWEEP": liquidity_sweep_signal(candles),
-        "STOCH_5_3_3": stochastic_cross_signal(candles),
-        "LEVELS_PLUS": levels_plus_signal(candles),
-        "POC_30": poc30_signal(candles),
-    }
-
-    call_votes = sum(v == "CALL" for v in votes.values())
-    put_votes = sum(v == "PUT" for v in votes.values())
-
-    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
-        return {"direction": "CALL", "votes": votes, "passed_rules": call_votes}, f"PREPARE_CALL | {call_votes}/4"
-    if put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
-        return {"direction": "PUT", "votes": votes, "passed_rules": put_votes}, f"PREPARE_PUT | {put_votes}/4"
-
-    return None, f"NO_PREPARE | {votes}"
-
-
-# =====================================================
-# MAIN SIGNAL EVALUATION (2/4 + EMA 9/20/50 + RSI)
-# =====================================================
-
-def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
-    if len(candles) < MIN_CANDLES:
-        return None, "not_enough_candles"
-
-    if symbol and next_candle_time is not None:
-        allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
-        if not allowed:
-            return None, reason
-
-    votes = {
-        "LIQUIDITY_SWEEP": liquidity_sweep_signal(candles),
-        "STOCH_5_3_3": stochastic_cross_signal(candles),
-        "LEVELS_PLUS": levels_plus_signal(candles),
-        "POC_30": poc30_signal(candles),
-    }
-
-    call_votes = sum(v == "CALL" for v in votes.values())
-    put_votes = sum(v == "PUT" for v in votes.values())
-
-    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
-        direction = "CALL"
-        passed = call_votes
-    elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
-        direction = "PUT"
-        passed = put_votes
-    else:
-        return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
-
-    confirmed, ema9, ema20, ema50, rsi, filter_reason, candle_quality = ema_rsi_confirmation(
-        candles, direction
-    )
-
-    if not confirmed:
-        return None, (
-            f"EMA_RSI_FILTER_FAILED ({filter_reason}) | "
-            f"Dir={direction} | EMA9={ema9} | EMA20={ema20} | EMA50={ema50} | RSI14={rsi}"
-        )
-
-    win_prob, signal_grade = compute_estimated_win_prob(
-        passed, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=confirm_hits
-    )
-
-    last = candles[-1]
-
-    return {
-        "direction": direction,
-        "win_prob": win_prob,
-        "signal_grade": signal_grade,
-        "passed_rules": passed,
-        "total_rules": TOTAL_STRATEGIES,
-        "ref_quote": last["close"],
-        "candle_time": last["time"],
-        "votes": votes,
-        "ema9": ema9,
-        "ema20": ema20,
-        "ema50": ema50,
-        "rsi14": rsi,
-    }, (
-        f"VALID_{direction} | win={win_prob}% ({signal_grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
-        f"EMA9={format_price(ema9)} | EMA20={format_price(ema20)} | "
-        f"EMA50={format_price(ema50)} | RSI14={rsi:.2f}"
-    )
 
 
 # =====================================================
@@ -1007,7 +980,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     last_prices = {}
     signals_sent = 0
     locked_order = None
-    prepare_sent_bars = set()
+    staged_at = {}
     confirm_hits = {}
     active_trade = None
     event_name = ""
@@ -1193,45 +1166,36 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left = (current["time"] + TIMEFRAME) - feed_time
 
-            # -------------------------------------
-            # PREPARE (TOUJOU VOYE 1 FWA PA BOUJI, PA FE ANYEN ANKÒ)
-            # -------------------------------------
-            prep_key = (symbol, current["time"])
-            if (
-                locked_order is None
-                and prep_key not in prepare_sent_bars
-                and PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX
-            ):
-                window = build_live_window(symbol, histories, current)
-                prep_data, prep_diag = evaluate_prepare_setup(
-                    window,
-                    symbol,
-                    compute_entry_timestamp(current["time"])
-                )
-                log(f"{symbol} ({int(seconds_left)}s): {prep_diag}")
-
-                if prep_data:
-                    prepare_sent_bars.add(prep_key)
-                    entry_str = datetime.fromtimestamp(
+            if locked_order is None and PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX:
+                if now - staged_at.get(symbol, 0) >= 2:
+                    staged_at[symbol] = now
+                    window = build_live_window(symbol, histories, current)
+                    signal, diag = evaluate_candles_pullback(
+                        window,
+                        symbol,
                         compute_entry_timestamp(current["time"]),
-                        tz=USER_TZ
-                    ).strftime("%I:%M:%S %p")
-                    payout = payout_map.get(symbol, MIN_PAYOUT)
-                    locked_order = {
-                        "symbol": symbol,
-                        "bar_time": current["time"],
-                        "direction": prep_data["direction"],
-                    }
-                    send_pre_signal_pair_alert(
-                        symbol, payout, entry_str, seconds_left, prep_data["direction"]
+                        confirm_hits=1
                     )
+                    log(f"{symbol} ({int(seconds_left)}s): {diag}")
+
+                    if signal:
+                        entry_str = datetime.fromtimestamp(
+                            compute_entry_timestamp(current["time"]),
+                            tz=USER_TZ
+                        ).strftime("%I:%M:%S %p")
+                        payout = payout_map.get(symbol, MIN_PAYOUT)
+                        locked_order = {
+                            "symbol": symbol,
+                            "bar_time": current["time"],
+                            "direction": signal["direction"],
+                        }
+                        send_pre_signal_pair_alert(
+                            symbol, payout, entry_str, seconds_left, signal["direction"]
+                        )
 
             if locked_order and symbol != locked_order["symbol"]:
                 continue
 
-            # -------------------------------------
-            # FINAL CONFIRMATION WINDOW (0s - 3s)
-            # -------------------------------------
             if CONFIRM_WINDOW_MIN <= seconds_left <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
                 key = (symbol, current["time"], locked_order["direction"] if locked_order else "")
                 next_hits = confirm_hits.get(key, 0) + 1
