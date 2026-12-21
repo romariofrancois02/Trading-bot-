@@ -10,12 +10,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — EMA 9/20/50 + RSI 14 + 4 STRATEGIES
+# ROMARIO PRO — EMA 9/20/50 + RSI 14 + 6 STRATEGIES
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA 9/20/50 RSI"
+VERSION = "ROMARIO PRO EMA 9/20/50 RSI 6STRAT"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -25,11 +25,11 @@ EXPIRATION = 60
 
 MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
-MAX_WAIT_SECONDS = 580
+MAX_WAIT_SECONDS = 360
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 180
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
@@ -43,18 +43,19 @@ EMA_MID_PERIOD = 20
 EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
-RSI_MIN = 35.0
-RSI_MAX = 65.0
+RSI_MIN = 45.0
+RSI_MAX = 55.0
 
 MAX_OPPOSITE_WICK_RATIO = 0.35
 MAX_EMA9_STRETCH_PCT = 0.0025
 MIN_CONFIRM_HITS = 2
 
 # =====================================================
-# FOUR STRATEGIES
+# SIX STRATEGIES (4/6 REQUIRED)
 # =====================================================
 
-MIN_STRATEGIES_PASS = 3
+TOTAL_STRATEGIES = 6
+MIN_STRATEGIES_PASS = 4
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -64,6 +65,14 @@ POC120_PERIOD = 120
 POC_BINS = 24
 
 LEVEL_TOUCH_TOLERANCE = 0.0015
+
+SWEEP_LOOKBACK = 15
+SWEEP_MIN_PIERCE_PCT = 0.0003
+SWEEP_WICK_RATIO = 0.45
+
+STOCH_K_PERIOD = 5
+STOCH_SMOOTH_K = 3
+STOCH_D_PERIOD = 3
 
 # =====================================================
 # PRE-ALERT / CONFIRMATION
@@ -143,7 +152,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA9-20-50-RSI/2.2",
+            "User-Agent": "RomarioPro-EMA9-20-50-6Strat/2.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -295,7 +304,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50).\n"
+        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + 6 strat).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -318,7 +327,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
-        f"📊 Estrateji dakò: {signal_data['passed_rules']}/4\n"
+        f"📊 Estrateji dakò: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
         f"🧭 {vote_text}\n"
         f"⚡ EMA9:  {format_price(signal_data['ema9'])}\n"
         f"📈 EMA20: {format_price(signal_data['ema20'])}\n"
@@ -436,7 +445,6 @@ def anti_fakeout_check(candles, direction, ema9):
     else:
         return False, "invalid_direction", 0.0
 
-    # Nòt kalite bouji a (0.0 a 1.0)
     body = abs(last["close"] - last["open"])
     body_ratio = body / rng
     wick_clean = max(0.0, 1.0 - (opp_ratio / MAX_OPPOSITE_WICK_RATIO))
@@ -488,30 +496,26 @@ def ema_rsi_confirmation(candles, direction):
 # =====================================================
 
 def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=1):
-    # Baz estrateji (4/4 pi wo pase 3/4)
-    strategy_score = 55.0 if passed_rules >= 4 else 48.0
+    # Baz estrateji sou 6 (4/6, 5/6, 6/6)
+    ratio = passed_rules / float(TOTAL_STRATEGIES)
+    strategy_score = 46.0 + (ratio * 24.0)
 
-    # Fòs aliyman EMA 9/20/50
     denom = max(abs(ema50), 1e-9)
     spread = (abs(ema9 - ema20) + abs(ema20 - ema50)) / denom
-    ema_score = min(14.0, (spread / 0.004) * 14.0)
+    ema_score = min(11.0, (spread / 0.004) * 11.0)
 
-    # Pozisyon RSI 14 (pi pre 50 = pi ekilibre)
     rsi_dist = abs(rsi - 50.0)
-    rsi_score = max(0.0, (1.0 - (rsi_dist / 10.0)) * 10.0)
+    rsi_score = max(0.0, (1.0 - (rsi_dist / 10.0)) * 8.0)
 
-    # Kalite bouji / absans fo mouvman
-    candle_score = candle_quality * 12.0
-
-    # Konfimasyon tick
-    confirm_bonus = 4.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
+    candle_score = candle_quality * 8.0
+    confirm_bonus = 3.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
 
     prob = strategy_score + ema_score + rsi_score + candle_score + confirm_bonus
     prob_int = int(max(55, min(95, round(prob))))
 
-    if prob_int >= 85:
+    if prob_int >= 86:
         grade = "GOOD SIGNAL (A+)"
-    elif prob_int >= 78:
+    elif prob_int >= 79:
         grade = "GOOD SIGNAL (A)"
     else:
         grade = "MODERATE (B)"
@@ -675,7 +679,112 @@ def poc120_signal(candles):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION
+# STRATEGY 5 — LIQUIDITY SWEEP WICK (TRAP)
+# =====================================================
+
+def liquidity_sweep_signal(candles):
+    if len(candles) < SWEEP_LOOKBACK + 1:
+        return None
+
+    w = candles[-(SWEEP_LOOKBACK + 1):-1]
+    swing_low = min(c["low"] for c in w)
+    swing_high = max(c["high"] for c in w)
+
+    last = candles[-1]
+    rng = last["high"] - last["low"]
+    if rng <= 0:
+        return None
+
+    lower_wick = min(last["open"], last["close"]) - last["low"]
+    upper_wick = last["high"] - max(last["open"], last["close"])
+
+    # Sweep anba swing low + rejeksyon fò pou monte (CALL)
+    if (
+        last["low"] < swing_low * (1.0 - SWEEP_MIN_PIERCE_PCT)
+        and last["close"] > swing_low
+        and last["close"] > last["open"]
+        and (lower_wick / rng) >= SWEEP_WICK_RATIO
+    ):
+        return "CALL"
+
+    # Sweep anwo swing high + rejeksyon fò pou desann (PUT)
+    if (
+        last["high"] > swing_high * (1.0 + SWEEP_MIN_PIERCE_PCT)
+        and last["close"] < swing_high
+        and last["close"] < last["open"]
+        and (upper_wick / rng) >= SWEEP_WICK_RATIO
+    ):
+        return "PUT"
+
+    return None
+
+
+# =====================================================
+# STRATEGY 6 — STOCHASTIC (5, 3, 3) CROSS (TIMING)
+# =====================================================
+
+def calculate_stochastic_5_3_3(candles):
+    min_needed = STOCH_K_PERIOD + STOCH_SMOOTH_K + STOCH_D_PERIOD
+    if len(candles) < min_needed:
+        return None
+
+    raw_k = []
+    for i in range(STOCH_K_PERIOD - 1, len(candles)):
+        window = candles[i - STOCH_K_PERIOD + 1:i + 1]
+        lowest_low = min(c["low"] for c in window)
+        highest_high = max(c["high"] for c in window)
+        denom = highest_high - lowest_low
+        if denom <= 0:
+            raw_k.append(50.0)
+        else:
+            k_val = ((candles[i]["close"] - lowest_low) / denom) * 100.0
+            raw_k.append(k_val)
+
+    if len(raw_k) < STOCH_SMOOTH_K:
+        return None
+
+    k_smooth = []
+    for i in range(STOCH_SMOOTH_K - 1, len(raw_k)):
+        seg = raw_k[i - STOCH_SMOOTH_K + 1:i + 1]
+        k_smooth.append(sum(seg) / STOCH_SMOOTH_K)
+
+    if len(k_smooth) < STOCH_D_PERIOD + 1:
+        return None
+
+    d_line = []
+    for i in range(STOCH_D_PERIOD - 1, len(k_smooth)):
+        seg = k_smooth[i - STOCH_D_PERIOD + 1:i + 1]
+        d_line.append(sum(seg) / STOCH_D_PERIOD)
+
+    if len(d_line) < 2:
+        return None
+
+    prev_k = k_smooth[-2]
+    curr_k = k_smooth[-1]
+    prev_d = d_line[-2]
+    curr_d = d_line[-1]
+
+    return prev_k, curr_k, prev_d, curr_d
+
+
+def stochastic_cross_signal(candles):
+    res = calculate_stochastic_5_3_3(candles)
+    if res is None:
+        return None
+
+    prev_k, curr_k, prev_d, curr_d = res
+
+    if prev_k <= prev_d and curr_k > curr_d and curr_k < 80.0:
+        return "CALL"
+
+    if prev_k >= prev_d and curr_k < curr_d and curr_k > 20.0:
+        return "PUT"
+
+    return None
+
+
+# =====================================================
+# MAIN SIGNAL EVALUATION (4/6)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -692,6 +801,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "LEVELS_PLUS": levels_plus_signal(candles),
         "POC_30": poc30_signal(candles),
         "POC_120": poc120_signal(candles),
+        "LIQUIDITY_SWEEP": liquidity_sweep_signal(candles),
+        "STOCH_5_3_3": stochastic_cross_signal(candles),
     }
 
     call_votes = sum(v == "CALL" for v in votes.values())
@@ -727,7 +838,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "win_prob": win_prob,
         "signal_grade": signal_grade,
         "passed_rules": passed,
-        "total_rules": 4,
+        "total_rules": TOTAL_STRATEGIES,
         "ref_quote": last["close"],
         "candle_time": last["time"],
         "votes": votes,
@@ -736,7 +847,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "ema50": ema50,
         "rsi14": rsi,
     }, (
-        f"VALID_{direction} | win={win_prob}% ({signal_grade}) | votes={passed}/4 | "
+        f"VALID_{direction} | win={win_prob}% ({signal_grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
         f"EMA9={format_price(ema9)} | EMA20={format_price(ema20)} | "
         f"EMA50={format_price(ema50)} | RSI14={rsi:.2f}"
     )
@@ -759,9 +870,11 @@ def score_setup_quality(candles):
         levels_plus_signal(candles),
         poc30_signal(candles),
         poc120_signal(candles),
+        liquidity_sweep_signal(candles),
+        stochastic_cross_signal(candles),
     ]
 
-    return round(20.0 + 20.0 * sum(v is not None for v in votes), 2)
+    return round(16.0 + 14.0 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
@@ -971,7 +1084,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
         log(
             f"{sym}: FINAL {signal_data['direction']} win={signal_data['win_prob']}% "
-            f"{signal_data['passed_rules']}/4; next candle {entry_str}"
+            f"{signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}"
         )
         return True
 
@@ -1204,7 +1317,7 @@ def main():
     global last_scan_time
 
     log(
-        f"{VERSION} starting | M1 | expiry 60s | 4 strategies | "
+        f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} strategies | "
         f"EMA9/20/50 | RSI14 {RSI_MIN:.0f}-{RSI_MAX:.0f} | min payout {MIN_PAYOUT:.0f}%"
     )
 
@@ -1221,7 +1334,7 @@ def main():
         sys.exit(0)
 
     if not eligible:
-        log(f"No open clean OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
+        log(f"No open OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
         sys.exit(0)
 
     histories, ranked = download_all_histories(eligible)
