@@ -10,12 +10,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — EMA 9/20/50 + RSI 14 + 2/4 STRATEGIES
+# ROMARIO PRO — EMA 9/20/50 + RSI 14 + ADX 14 + 3/6
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA 9/20/50 RSI 2/4"
+VERSION = "ROMARIO PRO EMA 9/20/50 RSI ADX 3/6"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -35,7 +35,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 122
 
 # =====================================================
-# EMA / RSI / ANTI-FAKEOUT FILTER
+# EMA / RSI / ADX / ANTI-FAKEOUT FILTER
 # =====================================================
 
 EMA_FAST_PERIOD = 9
@@ -46,21 +46,25 @@ RSI_PERIOD = 14
 RSI_MIN = 36.0
 RSI_MAX = 65.0
 
+ADX_PERIOD = 14
+ADX_MIN = 20.0
+
 MAX_OPPOSITE_WICK_RATIO = 0.35
 MAX_EMA9_STRETCH_PCT = 0.0025
 MIN_CONFIRM_HITS = 2
 
 # =====================================================
-# FOUR ACTIVE STRATEGIES (2/4 REQUIRED)
+# SIX ACTIVE STRATEGIES (3/6 REQUIRED)
 # =====================================================
 
-TOTAL_STRATEGIES = 4
-MIN_STRATEGIES_PASS = 2
+TOTAL_STRATEGIES = 6
+MIN_STRATEGIES_PASS = 3
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
 
 POC30_PERIOD = 30
+POC60_PERIOD = 60
 POC120_PERIOD = 120
 POC_BINS = 24
 
@@ -152,7 +156,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA9-20-50-2of4/2.4",
+            "User-Agent": "RomarioPro-EMA9-20-50-RSI-ADX-3of6/2.7",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -304,7 +308,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + 2/4).\n"
+        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + RSI + ADX + 3/6).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -333,6 +337,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"📈 EMA20: {format_price(signal_data['ema20'])}\n"
         f"📉 EMA50: {format_price(signal_data['ema50'])}\n"
         f"📊 RSI14: {signal_data['rsi14']:.2f}\n"
+        f"💪 ADX14: {signal_data['adx14']:.2f}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -407,6 +412,72 @@ def calculate_rsi(candles, period=14):
 
 
 # =====================================================
+# ADX 14 — WILDER METHOD
+# =====================================================
+
+def calculate_adx(candles, period=14):
+    if len(candles) < (period * 2) + 1:
+        return None
+
+    trs = []
+    plus_dms = []
+    minus_dms = []
+
+    for i in range(1, len(candles)):
+        curr = candles[i]
+        prev = candles[i - 1]
+
+        high_diff = curr["high"] - prev["high"]
+        low_diff = prev["low"] - curr["low"]
+
+        plus_dm = high_diff if (high_diff > low_diff and high_diff > 0) else 0.0
+        minus_dm = low_diff if (low_diff > high_diff and low_diff > 0) else 0.0
+
+        tr = max(
+            curr["high"] - curr["low"],
+            abs(curr["high"] - prev["close"]),
+            abs(curr["low"] - prev["close"])
+        )
+
+        trs.append(tr)
+        plus_dms.append(plus_dm)
+        minus_dms.append(minus_dm)
+
+    atr = sum(trs[:period]) / period
+    plus_dm_smooth = sum(plus_dms[:period]) / period
+    minus_dm_smooth = sum(minus_dms[:period]) / period
+
+    dxs = []
+
+    def calc_dx(tr_val, p_val, m_val):
+        if tr_val <= 0:
+            return 0.0
+        plus_di = 100.0 * (p_val / tr_val)
+        minus_di = 100.0 * (m_val / tr_val)
+        denom = plus_di + minus_di
+        if denom <= 0:
+            return 0.0
+        return 100.0 * abs(plus_di - minus_di) / denom
+
+    dxs.append(calc_dx(atr, plus_dm_smooth, minus_dm_smooth))
+
+    for i in range(period, len(trs)):
+        atr = ((atr * (period - 1)) + trs[i]) / period
+        plus_dm_smooth = ((plus_dm_smooth * (period - 1)) + plus_dms[i]) / period
+        minus_dm_smooth = ((minus_dm_smooth * (period - 1)) + minus_dms[i]) / period
+        dxs.append(calc_dx(atr, plus_dm_smooth, minus_dm_smooth))
+
+    if len(dxs) < period:
+        return None
+
+    adx = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx = ((adx * (period - 1)) + dx) / period
+
+    return adx
+
+
+# =====================================================
 # ANTI-FAKEOUT CANDLE CHECK
 # =====================================================
 
@@ -455,7 +526,7 @@ def anti_fakeout_check(candles, direction, ema9):
 
 
 # =====================================================
-# EMA 9/20/50 + RSI CONFIRMATION
+# EMA 9/20/50 + RSI + ADX CONFIRMATION
 # =====================================================
 
 def ema_rsi_confirmation(candles, direction):
@@ -465,51 +536,57 @@ def ema_rsi_confirmation(candles, direction):
     ema20 = calculate_ema(closes, EMA_MID_PERIOD)
     ema50 = calculate_ema(closes, EMA_SLOW_PERIOD)
     rsi = calculate_rsi(candles, RSI_PERIOD)
+    adx = calculate_adx(candles, ADX_PERIOD)
 
-    if None in (ema9, ema20, ema50, rsi):
-        return False, ema9, ema20, ema50, rsi, "missing_indicator", 0.0
+    if None in (ema9, ema20, ema50, rsi, adx):
+        return False, ema9, ema20, ema50, rsi, adx, "missing_indicator", 0.0
 
     if not (RSI_MIN <= rsi <= RSI_MAX):
-        return False, ema9, ema20, ema50, rsi, f"rsi_out_of_range_{rsi:.2f}", 0.0
+        return False, ema9, ema20, ema50, rsi, adx, f"rsi_out_of_range_{rsi:.2f}", 0.0
+
+    if adx < ADX_MIN:
+        return False, ema9, ema20, ema50, rsi, adx, f"adx_too_weak_{adx:.2f}", 0.0
 
     if direction == "CALL":
         if not (ema9 > ema20 > ema50):
-            return False, ema9, ema20, ema50, rsi, "ema_not_bull_aligned", 0.0
+            return False, ema9, ema20, ema50, rsi, adx, "ema_not_bull_aligned", 0.0
         if closes[-1] < ema9:
-            return False, ema9, ema20, ema50, rsi, "close_below_ema9", 0.0
+            return False, ema9, ema20, ema50, rsi, adx, "close_below_ema9", 0.0
 
     if direction == "PUT":
         if not (ema9 < ema20 < ema50):
-            return False, ema9, ema20, ema50, rsi, "ema_not_bear_aligned", 0.0
+            return False, ema9, ema20, ema50, rsi, adx, "ema_not_bear_aligned", 0.0
         if closes[-1] > ema9:
-            return False, ema9, ema20, ema50, rsi, "close_above_ema9", 0.0
+            return False, ema9, ema20, ema50, rsi, adx, "close_above_ema9", 0.0
 
     ok_fakeout, reason, candle_quality = anti_fakeout_check(candles, direction, ema9)
     if not ok_fakeout:
-        return False, ema9, ema20, ema50, rsi, reason, 0.0
+        return False, ema9, ema20, ema50, rsi, adx, reason, 0.0
 
-    return True, ema9, ema20, ema50, rsi, "ok", candle_quality
+    return True, ema9, ema20, ema50, rsi, adx, "ok", candle_quality
 
 
 # =====================================================
 # ESTIMATION WIN PROBABILITY (DEPANN OPERASYON / BON SIYAL)
 # =====================================================
 
-def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=1):
+def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, adx, candle_quality, confirm_hits=1):
     ratio = passed_rules / float(TOTAL_STRATEGIES)
-    strategy_score = 48.0 + (ratio * 22.0)
+    strategy_score = 46.0 + (ratio * 20.0)
 
     denom = max(abs(ema50), 1e-9)
     spread = (abs(ema9 - ema20) + abs(ema20 - ema50)) / denom
-    ema_score = min(11.0, (spread / 0.004) * 11.0)
+    ema_score = min(10.0, (spread / 0.004) * 10.0)
 
     rsi_dist = abs(rsi - 50.0)
-    rsi_score = max(0.0, (1.0 - (rsi_dist / 10.0)) * 8.0)
+    rsi_score = max(0.0, (1.0 - (rsi_dist / 10.0)) * 7.0)
+
+    adx_score = min(6.0, max(0.0, ((adx - ADX_MIN) / 20.0) * 6.0))
 
     candle_score = candle_quality * 8.0
     confirm_bonus = 3.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
 
-    prob = strategy_score + ema_score + rsi_score + candle_score + confirm_bonus
+    prob = strategy_score + ema_score + rsi_score + adx_score + candle_score + confirm_bonus
     prob_int = int(max(55, min(95, round(prob))))
 
     if prob_int >= 85:
@@ -543,7 +620,6 @@ def liquidity_sweep_signal(candles):
     lower_wick = min(last["open"], last["close"]) - last["low"]
     upper_wick = last["high"] - max(last["open"], last["close"])
 
-    # Sweep anba swing low + mèch pi gwo pase mwayèn bouji yo + fèmen anwo swing low
     if (
         last["low"] < swing_low * (1.0 - SWEEP_MIN_PIERCE_PCT)
         and lower_wick >= avg_rng * 0.65
@@ -553,7 +629,6 @@ def liquidity_sweep_signal(candles):
     ):
         return "CALL"
 
-    # Sweep anwo swing high + mèch pi gwo pase mwayèn bouji yo + fèmen anba swing high
     if (
         last["high"] > swing_high * (1.0 + SWEEP_MIN_PIERCE_PCT)
         and upper_wick >= avg_rng * 0.65
@@ -615,11 +690,9 @@ def stochastic_cross_signal(candles):
 
     prev_k, curr_k, prev_d, curr_d = res
 
-    # Kwazman %K > %D ki sot nan zòn ba (< 30) oswa rejè anba 75
     if prev_k <= prev_d and curr_k > curr_d and (prev_k < 30.0 or curr_k < 75.0):
         return "CALL"
 
-    # Kwazman %K < %D ki sot nan zòn wo (> 70) oswa rejè anwo 25
     if prev_k >= prev_d and curr_k < curr_d and (prev_k > 70.0 or curr_k > 25.0):
         return "PUT"
 
@@ -627,7 +700,46 @@ def stochastic_cross_signal(candles):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (2/4)
+# AUTO CHART (12 CANDLES STRUCTURE + REJECTION)
+# =====================================================
+
+def auto_chart_signal(candles):
+    if len(candles) < AUTO_CHART_LOOKBACK + 2:
+        return None
+
+    w = candles[-(AUTO_CHART_LOOKBACK + 1):-1]
+    range_low = min(c["low"] for c in w)
+    range_high = max(c["high"] for c in w)
+    last = candles[-1]
+    rng = last["high"] - last["low"]
+    if rng <= 0:
+        return None
+
+    tol = LEVEL_TOUCH_TOLERANCE
+    lower_wick = min(last["open"], last["close"]) - last["low"]
+    upper_wick = last["high"] - max(last["open"], last["close"])
+
+    if (
+        last["low"] <= range_low * (1.0 + tol)
+        and last["close"] > range_low
+        and last["close"] > last["open"]
+        and lower_wick / rng >= 0.25
+    ):
+        return "CALL"
+
+    if (
+        last["high"] >= range_high * (1.0 - tol)
+        and last["close"] < range_high
+        and last["close"] < last["open"]
+        and upper_wick / rng >= 0.25
+    ):
+        return "PUT"
+
+    return None
+
+
+# =====================================================
+# MAIN SIGNAL EVALUATION (3/6)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -644,6 +756,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "STOCH_5_3_3": stochastic_cross_signal(candles),
         "LEVELS_PLUS": levels_plus_signal(candles),
         "POC_30": poc30_signal(candles),
+        "AUTO_CHART": auto_chart_signal(candles),
+        "POC_60": poc60_signal(candles),
     }
 
     call_votes = sum(v == "CALL" for v in votes.values())
@@ -658,18 +772,19 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
 
-    confirmed, ema9, ema20, ema50, rsi, filter_reason, candle_quality = ema_rsi_confirmation(
+    confirmed, ema9, ema20, ema50, rsi, adx, filter_reason, candle_quality = ema_rsi_confirmation(
         candles, direction
     )
 
     if not confirmed:
         return None, (
-            f"EMA_RSI_FILTER_FAILED ({filter_reason}) | "
-            f"Dir={direction} | EMA9={ema9} | EMA20={ema20} | EMA50={ema50} | RSI14={rsi}"
+            f"EMA_RSI_ADX_FILTER_FAILED ({filter_reason}) | "
+            f"Dir={direction} | EMA9={ema9} | EMA20={ema20} | EMA50={ema50} | "
+            f"RSI14={rsi} | ADX14={adx}"
         )
 
     win_prob, signal_grade = compute_estimated_win_prob(
-        passed, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=confirm_hits
+        passed, ema9, ema20, ema50, rsi, adx, candle_quality, confirm_hits=confirm_hits
     )
 
     last = candles[-1]
@@ -687,15 +802,16 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "ema20": ema20,
         "ema50": ema50,
         "rsi14": rsi,
+        "adx14": adx,
     }, (
         f"VALID_{direction} | win={win_prob}% ({signal_grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
         f"EMA9={format_price(ema9)} | EMA20={format_price(ema20)} | "
-        f"EMA50={format_price(ema50)} | RSI14={rsi:.2f}"
+        f"EMA50={format_price(ema50)} | RSI14={rsi:.2f} | ADX14={adx:.2f}"
     )
 
 
 # =====================================================
-# LEVELS+ & POC 30 (KITE JAN LI YE A)
+# LEVELS+ & POC 30 / POC 60 (KITE JAN LI YE A)
 # =====================================================
 
 def levels_plus_signal(candles):
@@ -790,6 +906,26 @@ def poc30_signal(candles):
     return None
 
 
+def poc60_signal(candles):
+    if len(candles) < POC60_PERIOD + 1:
+        return None
+
+    poc = calculate_poc(candles[:-1], POC60_PERIOD)
+    if poc is None:
+        return None
+
+    prev = candles[-2]
+    last = candles[-1]
+
+    if prev["close"] < poc and last["close"] > poc and last["close"] > last["open"]:
+        return "CALL"
+
+    if prev["close"] > poc and last["close"] < poc and last["close"] < last["open"]:
+        return "PUT"
+
+    return None
+
+
 # =====================================================
 # SETUP QUALITY
 # =====================================================
@@ -807,9 +943,11 @@ def score_setup_quality(candles):
         stochastic_cross_signal(candles),
         levels_plus_signal(candles),
         poc30_signal(candles),
+        auto_chart_signal(candles),
+        poc60_signal(candles),
     ]
 
-    return round(20.0 + 20.0 * sum(v is not None for v in votes), 2)
+    return round(10.0 + 15.0 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
@@ -1253,7 +1391,7 @@ def main():
 
     log(
         f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} strategies | "
-        f"EMA9/20/50 | RSI14 {RSI_MIN:.0f}-{RSI_MAX:.0f} | min payout {MIN_PAYOUT:.0f}%"
+        f"EMA9/20/50 | RSI14 {RSI_MIN:.0f}-{RSI_MAX:.0f} | ADX14>={ADX_MIN:.0f} | min payout {MIN_PAYOUT:.0f}%"
     )
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
