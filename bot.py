@@ -25,11 +25,11 @@ EXPIRATION = 60
 
 MIN_PAYOUT = 92.0
 MAX_SIGNALS_PER_RUN = 1
-MAX_WAIT_SECONDS = 580
+MAX_WAIT_SECONDS = 360
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 120
+RESCAN_INTERVAL = 180
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
@@ -43,8 +43,8 @@ EMA_MID_PERIOD = 20
 EMA_SLOW_PERIOD = 50
 
 RSI_PERIOD = 14
-RSI_MIN = 35.0
-RSI_MAX = 65.0
+RSI_MIN = 45.0
+RSI_MAX = 55.0
 
 MAX_OPPOSITE_WICK_RATIO = 0.35
 MAX_EMA9_STRETCH_PCT = 0.0025
@@ -54,7 +54,7 @@ MIN_CONFIRM_HITS = 2
 # FOUR STRATEGIES
 # =====================================================
 
-MIN_STRATEGIES_PASS = 2
+MIN_STRATEGIES_PASS = 3
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -76,21 +76,8 @@ CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 0.0
 
 # =====================================================
-# PAIR FILTERING
+# PAIR FILTERING — TOUT MACHE YO
 # =====================================================
-
-MAJOR_CURRENCIES = {
-    "USD", "EUR", "GBP", "JPY",
-    "AUD", "CAD", "CHF", "NZD"
-}
-
-TOXIC_CURRENCIES = (
-    "TRY", "ZAR", "MXN", "BRL", "PLN", "RUB",
-    "INR", "CNH", "CNY", "THB", "HUF", "SEK",
-    "NOK", "MYR", "SYP", "NGN", "IDR", "OMR",
-    "PKR", "UAH", "JOD", "YER", "BDT", "DZD",
-    "ARS", "COP", "EGP", "KES", "MAD", "PHP", "VND"
-)
 
 LOSS_COOLDOWN_SECONDS = 1800
 
@@ -156,7 +143,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA9-20-50-RSI/2.1",
+            "User-Agent": "RomarioPro-EMA9-20-50-RSI/2.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -183,19 +170,7 @@ def format_display_pair(symbol):
 
 
 def is_clean_pair(symbol):
-    up = symbol.upper()
-    base = up.replace("_OTC", "").replace("-OTC", "").replace("/", "")
-
-    if any(code in base for code in TOXIC_CURRENCIES):
-        return False
-
-    if len(base) == 6 and base.isalpha():
-        return (
-            base[:3] in MAJOR_CURRENCIES
-            and base[3:] in MAJOR_CURRENCIES
-        )
-
-    return True
+    return bool(str(symbol).strip())
 
 
 def compute_entry_timestamp(bar_time):
@@ -342,6 +317,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
+        f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
         f"📊 Estrateji dakò: {signal_data['passed_rules']}/4\n"
         f"🧭 {vote_text}\n"
         f"⚡ EMA9:  {format_price(signal_data['ema9'])}\n"
@@ -431,34 +407,43 @@ def anti_fakeout_check(candles, direction, ema9):
 
     rng = last["high"] - last["low"]
     if rng <= 0:
-        return False, "zero_range"
+        return False, "zero_range", 0.0
 
     upper_wick = last["high"] - max(last["open"], last["close"])
     lower_wick = min(last["open"], last["close"]) - last["low"]
 
-    # Evite pri ki twò lwen EMA9 (spike / exhaustion)
-    if ema9 and ema9 > 0:
-        stretch = abs(last["close"] - ema9) / ema9
-        if stretch > MAX_EMA9_STRETCH_PCT:
-            return False, f"ema9_stretch_{stretch:.5f}"
+    stretch = abs(last["close"] - ema9) / ema9 if ema9 and ema9 > 0 else 0.0
+    if ema9 and ema9 > 0 and stretch > MAX_EMA9_STRETCH_PCT:
+        return False, f"ema9_stretch_{stretch:.5f}", 0.0
 
     if direction == "CALL":
         if not (last["close"] > last["open"]):
-            return False, "last_candle_not_bullish"
-        if (upper_wick / rng) > MAX_OPPOSITE_WICK_RATIO:
-            return False, "heavy_upper_wick"
+            return False, "last_candle_not_bullish", 0.0
+        opp_ratio = upper_wick / rng
+        if opp_ratio > MAX_OPPOSITE_WICK_RATIO:
+            return False, "heavy_upper_wick", 0.0
         if prev["close"] < prev["open"] and (prev["high"] - prev["low"]) > rng * 2.2:
-            return False, "prev_bear_spike"
+            return False, "prev_bear_spike", 0.0
 
     elif direction == "PUT":
         if not (last["close"] < last["open"]):
-            return False, "last_candle_not_bearish"
-        if (lower_wick / rng) > MAX_OPPOSITE_WICK_RATIO:
-            return False, "heavy_lower_wick"
+            return False, "last_candle_not_bearish", 0.0
+        opp_ratio = lower_wick / rng
+        if opp_ratio > MAX_OPPOSITE_WICK_RATIO:
+            return False, "heavy_lower_wick", 0.0
         if prev["close"] > prev["open"] and (prev["high"] - prev["low"]) > rng * 2.2:
-            return False, "prev_bull_spike"
+            return False, "prev_bull_spike", 0.0
+    else:
+        return False, "invalid_direction", 0.0
 
-    return True, "ok"
+    # Nòt kalite bouji a (0.0 a 1.0)
+    body = abs(last["close"] - last["open"])
+    body_ratio = body / rng
+    wick_clean = max(0.0, 1.0 - (opp_ratio / MAX_OPPOSITE_WICK_RATIO))
+    stretch_clean = max(0.0, 1.0 - (stretch / MAX_EMA9_STRETCH_PCT))
+    candle_quality = round((0.45 * body_ratio) + (0.35 * wick_clean) + (0.20 * stretch_clean), 4)
+
+    return True, "ok", candle_quality
 
 
 # =====================================================
@@ -474,28 +459,64 @@ def ema_rsi_confirmation(candles, direction):
     rsi = calculate_rsi(candles, RSI_PERIOD)
 
     if None in (ema9, ema20, ema50, rsi):
-        return False, ema9, ema20, ema50, rsi, "missing_indicator"
+        return False, ema9, ema20, ema50, rsi, "missing_indicator", 0.0
 
     if not (RSI_MIN <= rsi <= RSI_MAX):
-        return False, ema9, ema20, ema50, rsi, f"rsi_out_of_range_{rsi:.2f}"
+        return False, ema9, ema20, ema50, rsi, f"rsi_out_of_range_{rsi:.2f}", 0.0
 
     if direction == "CALL":
         if not (ema9 > ema20 > ema50):
-            return False, ema9, ema20, ema50, rsi, "ema_not_bull_aligned"
+            return False, ema9, ema20, ema50, rsi, "ema_not_bull_aligned", 0.0
         if closes[-1] < ema9:
-            return False, ema9, ema20, ema50, rsi, "close_below_ema9"
+            return False, ema9, ema20, ema50, rsi, "close_below_ema9", 0.0
 
     if direction == "PUT":
         if not (ema9 < ema20 < ema50):
-            return False, ema9, ema20, ema50, rsi, "ema_not_bear_aligned"
+            return False, ema9, ema20, ema50, rsi, "ema_not_bear_aligned", 0.0
         if closes[-1] > ema9:
-            return False, ema9, ema20, ema50, rsi, "close_above_ema9"
+            return False, ema9, ema20, ema50, rsi, "close_above_ema9", 0.0
 
-    ok_fakeout, reason = anti_fakeout_check(candles, direction, ema9)
+    ok_fakeout, reason, candle_quality = anti_fakeout_check(candles, direction, ema9)
     if not ok_fakeout:
-        return False, ema9, ema20, ema50, rsi, reason
+        return False, ema9, ema20, ema50, rsi, reason, 0.0
 
-    return True, ema9, ema20, ema50, rsi, "ok"
+    return True, ema9, ema20, ema50, rsi, "ok", candle_quality
+
+
+# =====================================================
+# ESTIMATION WIN PROBABILITY (DEPANN OPERASYON / BON SIYAL)
+# =====================================================
+
+def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=1):
+    # Baz estrateji (4/4 pi wo pase 3/4)
+    strategy_score = 55.0 if passed_rules >= 4 else 48.0
+
+    # Fòs aliyman EMA 9/20/50
+    denom = max(abs(ema50), 1e-9)
+    spread = (abs(ema9 - ema20) + abs(ema20 - ema50)) / denom
+    ema_score = min(14.0, (spread / 0.004) * 14.0)
+
+    # Pozisyon RSI 14 (pi pre 50 = pi ekilibre)
+    rsi_dist = abs(rsi - 50.0)
+    rsi_score = max(0.0, (1.0 - (rsi_dist / 10.0)) * 10.0)
+
+    # Kalite bouji / absans fo mouvman
+    candle_score = candle_quality * 12.0
+
+    # Konfimasyon tick
+    confirm_bonus = 4.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
+
+    prob = strategy_score + ema_score + rsi_score + candle_score + confirm_bonus
+    prob_int = int(max(55, min(95, round(prob))))
+
+    if prob_int >= 85:
+        grade = "GOOD SIGNAL (A+)"
+    elif prob_int >= 78:
+        grade = "GOOD SIGNAL (A)"
+    else:
+        grade = "MODERATE (B)"
+
+    return prob_int, grade
 
 
 # =====================================================
@@ -657,7 +678,7 @@ def poc120_signal(candles):
 # MAIN SIGNAL EVALUATION
 # =====================================================
 
-def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
+def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
 
@@ -685,7 +706,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes}"
 
-    confirmed, ema9, ema20, ema50, rsi, filter_reason = ema_rsi_confirmation(
+    confirmed, ema9, ema20, ema50, rsi, filter_reason, candle_quality = ema_rsi_confirmation(
         candles, direction
     )
 
@@ -695,11 +716,16 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
             f"Dir={direction} | EMA9={ema9} | EMA20={ema20} | EMA50={ema50} | RSI14={rsi}"
         )
 
+    win_prob, signal_grade = compute_estimated_win_prob(
+        passed, ema9, ema20, ema50, rsi, candle_quality, confirm_hits=confirm_hits
+    )
+
     last = candles[-1]
 
     return {
         "direction": direction,
-        "win_prob": int(passed / 4 * 100),
+        "win_prob": win_prob,
+        "signal_grade": signal_grade,
         "passed_rules": passed,
         "total_rules": 4,
         "ref_quote": last["close"],
@@ -710,7 +736,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None):
         "ema50": ema50,
         "rsi14": rsi,
     }, (
-        f"VALID_{direction} | votes={passed}/4 | "
+        f"VALID_{direction} | win={win_prob}% ({signal_grade}) | votes={passed}/4 | "
         f"EMA9={format_price(ema9)} | EMA20={format_price(ema20)} | "
         f"EMA50={format_price(ema50)} | RSI14={rsi:.2f}"
     )
@@ -943,7 +969,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         locked_order = None
         confirm_hits.clear()
 
-        log(f"{sym}: FINAL {signal_data['direction']} {signal_data['passed_rules']}/4; next candle {entry_str}")
+        log(
+            f"{sym}: FINAL {signal_data['direction']} win={signal_data['win_prob']}% "
+            f"{signal_data['passed_rules']}/4; next candle {entry_str}"
+        )
         return True
 
     log("Stream monitoring: " + ", ".join(symbols))
@@ -1057,12 +1086,14 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     and locked_order["symbol"] == symbol
                     and locked_order["bar_time"] == closed_bar["time"]
                 ):
+                    hits = confirm_hits.get((symbol, closed_bar["time"], locked_order["direction"]), 0)
                     signal, diag = evaluate_candles_pullback(
                         histories[symbol],
                         symbol,
-                        compute_entry_timestamp(closed_bar["time"])
+                        compute_entry_timestamp(closed_bar["time"]),
+                        confirm_hits=hits
                     )
-                    if signal and confirm_hits.get((symbol, closed_bar["time"], signal["direction"]), 0) >= MIN_CONFIRM_HITS:
+                    if signal and hits >= MIN_CONFIRM_HITS:
                         if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
                             active_trade["entry_price"] = price
                     else:
@@ -1094,7 +1125,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     signal, diag = evaluate_candles_pullback(
                         window,
                         symbol,
-                        compute_entry_timestamp(current["time"])
+                        compute_entry_timestamp(current["time"]),
+                        confirm_hits=1
                     )
                     log(f"{symbol} ({int(seconds_left)}s): {diag}")
 
@@ -1117,11 +1149,14 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 continue
 
             if CONFIRM_WINDOW_MIN <= seconds_left <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
+                key = (symbol, current["time"], locked_order["direction"] if locked_order else "")
+                next_hits = confirm_hits.get(key, 0) + 1
                 window = build_live_window(symbol, histories, current)
                 signal, diag = evaluate_candles_pullback(
                     window,
                     symbol,
-                    compute_entry_timestamp(current["time"])
+                    compute_entry_timestamp(current["time"]),
+                    confirm_hits=next_hits
                 )
 
                 if signal:
