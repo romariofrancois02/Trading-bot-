@@ -10,12 +10,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — EMA 9/20/50 + RSI 14 + ADX 14 + 3/6
+# ROMARIO PRO — EMA 9/20/50 + RSI 14 + ADX 14 + 3/5
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA 9/20/50 RSI ADX 3/6"
+VERSION = "ROMARIO PRO EMA 9/20/50 RSI ADX 3/5"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -29,7 +29,7 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 122
@@ -47,18 +47,18 @@ RSI_MIN = 36.0
 RSI_MAX = 65.0
 
 ADX_PERIOD = 14
-ADX_MIN = 24.0
+ADX_MIN = 23.0
 
 MAX_OPPOSITE_WICK_RATIO = 0.35
 MAX_EMA9_STRETCH_PCT = 0.0025
 MIN_CONFIRM_HITS = 2
 
 # =====================================================
-# SIX ACTIVE STRATEGIES (3/6 REQUIRED)
+# FIVE ACTIVE STRATEGIES (3/5 REQUIRED)
 # =====================================================
 
-TOTAL_STRATEGIES = 6
-MIN_STRATEGIES_PASS = 2
+TOTAL_STRATEGIES = 5
+MIN_STRATEGIES_PASS = 3
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
@@ -77,6 +77,14 @@ SWEEP_WICK_RATIO = 0.40
 STOCH_K_PERIOD = 5
 STOCH_SMOOTH_K = 3
 STOCH_D_PERIOD = 3
+
+# Williams Alligator (Smoothed Moving Averages via Wilder)
+ALLIGATOR_JAW_PERIOD = 13
+ALLIGATOR_JAW_SHIFT = 8
+ALLIGATOR_TEETH_PERIOD = 8
+ALLIGATOR_TEETH_SHIFT = 5
+ALLIGATOR_LIPS_PERIOD = 5
+ALLIGATOR_LIPS_SHIFT = 3
 
 # =====================================================
 # PRE-ALERT / CONFIRMATION
@@ -156,10 +164,17 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA9-20-50-RSI-ADX-3of6/2.7",
+            "User-Agent": "RomarioPro-EMA9-20-50-RSI-ADX-Alligator-3of5/2.8",
             "Accept": "application/json"
         })
     return _thread_local.session
+
+
+def normalize_payout(raw_value):
+    payout = float(raw_value)
+    if 0.0 < payout <= 1.0:
+        payout *= 100.0
+    return payout
 
 
 def format_price(value):
@@ -308,7 +323,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + RSI + ADX + 3/6).\n"
+        f"⏳ Siyal final ap tann konfimasyon (EMA 9/20/50 + RSI + ADX + 3/5).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -600,7 +615,7 @@ def compute_estimated_win_prob(passed_rules, ema9, ema20, ema50, rsi, adx, candl
 
 
 # =====================================================
-# STRATEGY A — LIQUIDITY SWEEP WICK (DIFERAN)
+# STRATEGY A — LIQUIDITY SWEEP WICK
 # =====================================================
 
 def liquidity_sweep_signal(candles):
@@ -642,7 +657,7 @@ def liquidity_sweep_signal(candles):
 
 
 # =====================================================
-# STRATEGY B — STOCHASTIC (5, 3, 3) CROSS (DIFERAN)
+# STRATEGY B — STOCHASTIC (5, 3, 3) CROSS
 # =====================================================
 
 def calculate_stochastic_5_3_3(candles):
@@ -700,46 +715,56 @@ def stochastic_cross_signal(candles):
 
 
 # =====================================================
-# AUTO CHART (12 CANDLES STRUCTURE + REJECTION)
+# STRATEGY E — WILLIAMS ALLIGATOR (JAW / TEETH / LIPS)
 # =====================================================
 
-def auto_chart_signal(candles):
-    if len(candles) < AUTO_CHART_LOOKBACK + 2:
+def calculate_smma_series(values, period):
+    if len(values) < period:
+        return []
+    series = []
+    smma = sum(values[:period]) / period
+    series.append(smma)
+    for v in values[period:]:
+        smma = ((smma * (period - 1)) + v) / period
+        series.append(smma)
+    return series
+
+
+def alligator_signal(candles):
+    needed = ALLIGATOR_JAW_PERIOD + ALLIGATOR_JAW_SHIFT + 2
+    if len(candles) < needed:
         return None
 
-    w = candles[-(AUTO_CHART_LOOKBACK + 1):-1]
-    range_low = min(c["low"] for c in w)
-    range_high = max(c["high"] for c in w)
-    last = candles[-1]
-    rng = last["high"] - last["low"]
-    if rng <= 0:
-        return None
+    medians = [(c["high"] + c["low"]) / 2.0 for c in candles]
 
-    tol = LEVEL_TOUCH_TOLERANCE
-    lower_wick = min(last["open"], last["close"]) - last["low"]
-    upper_wick = last["high"] - max(last["open"], last["close"])
+    jaw_series = calculate_smma_series(medians, ALLIGATOR_JAW_PERIOD)
+    teeth_series = calculate_smma_series(medians, ALLIGATOR_TEETH_PERIOD)
+    lips_series = calculate_smma_series(medians, ALLIGATOR_LIPS_PERIOD)
 
     if (
-        last["low"] <= range_low * (1.0 + tol)
-        and last["close"] > range_low
-        and last["close"] > last["open"]
-        and lower_wick / rng >= 0.25
+        len(jaw_series) <= ALLIGATOR_JAW_SHIFT
+        or len(teeth_series) <= ALLIGATOR_TEETH_SHIFT
+        or len(lips_series) <= ALLIGATOR_LIPS_SHIFT
     ):
+        return None
+
+    jaw = jaw_series[-(ALLIGATOR_JAW_SHIFT + 1)]
+    teeth = teeth_series[-(ALLIGATOR_TEETH_SHIFT + 1)]
+    lips = lips_series[-(ALLIGATOR_LIPS_SHIFT + 1)]
+
+    close_price = candles[-1]["close"]
+
+    if lips > teeth > jaw and close_price > lips:
         return "CALL"
 
-    if (
-        last["high"] >= range_high * (1.0 - tol)
-        and last["close"] < range_high
-        and last["close"] < last["open"]
-        and upper_wick / rng >= 0.25
-    ):
+    if lips < teeth < jaw and close_price < lips:
         return "PUT"
 
     return None
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (3/6)
+# MAIN SIGNAL EVALUATION (3/5)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -756,8 +781,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "STOCH_5_3_3": stochastic_cross_signal(candles),
         "LEVELS_PLUS": levels_plus_signal(candles),
         "POC_30": poc30_signal(candles),
-        "AUTO_CHART": auto_chart_signal(candles),
-        "POC_60": poc60_signal(candles),
+        "ALLIGATOR": alligator_signal(candles),
     }
 
     call_votes = sum(v == "CALL" for v in votes.values())
@@ -811,7 +835,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
 
 
 # =====================================================
-# LEVELS+ & POC 30 / POC 60 (KITE JAN LI YE A)
+# LEVELS+ & POC 30 (KITE JAN LI YE A)
 # =====================================================
 
 def levels_plus_signal(candles):
@@ -906,26 +930,6 @@ def poc30_signal(candles):
     return None
 
 
-def poc60_signal(candles):
-    if len(candles) < POC60_PERIOD + 1:
-        return None
-
-    poc = calculate_poc(candles[:-1], POC60_PERIOD)
-    if poc is None:
-        return None
-
-    prev = candles[-2]
-    last = candles[-1]
-
-    if prev["close"] < poc and last["close"] > poc and last["close"] > last["open"]:
-        return "CALL"
-
-    if prev["close"] > poc and last["close"] < poc and last["close"] < last["open"]:
-        return "PUT"
-
-    return None
-
-
 # =====================================================
 # SETUP QUALITY
 # =====================================================
@@ -943,15 +947,14 @@ def score_setup_quality(candles):
         stochastic_cross_signal(candles),
         levels_plus_signal(candles),
         poc30_signal(candles),
-        auto_chart_signal(candles),
-        poc60_signal(candles),
+        alligator_signal(candles),
     ]
 
-    return round(10.0 + 15.0 * sum(v is not None for v in votes), 2)
+    return round(15.0 + 17.0 * sum(v is not None for v in votes), 2)
 
 
 # =====================================================
-# OTCHARTS SYMBOLS
+# OTCHARTS SYMBOLS & LIVE PAYOUT
 # =====================================================
 
 def get_eligible_symbols():
@@ -967,7 +970,7 @@ def get_eligible_symbols():
             continue
 
         try:
-            payout = float(item.get("payout", 0.0))
+            payout = normalize_payout(item.get("payout", 0.0))
         except (TypeError, ValueError):
             continue
 
@@ -979,6 +982,20 @@ def get_eligible_symbols():
 
     eligible.sort(key=lambda x: (-x["payout"], x["symbol"]))
     return eligible
+
+
+def get_live_payout(symbol):
+    try:
+        data = api_get("/v1/symbols", params={"venue": VENUE})
+        for item in data.get("symbols", []):
+            sym = (item.get("symbol") or "").strip()
+            if sym == symbol:
+                if item.get("open") is False:
+                    return 0.0
+                return normalize_payout(item.get("payout", 0.0))
+    except Exception as exc:
+        log(f"{symbol}: live payout check failed: {exc}")
+    return None
 
 
 # =====================================================
@@ -1126,7 +1143,16 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     def emit_final_signal(sym, bar_time, quote, sec_left, signal_data):
         nonlocal signals_sent, active_trade, locked_order
 
-        payout = payout_map.get(sym, MIN_PAYOUT)
+        live_payout = get_live_payout(sym)
+        if live_payout is None or live_payout < MIN_PAYOUT:
+            log(f"{sym}: SIGNAL BLOCKED — live payout={live_payout}% < {MIN_PAYOUT:.0f}%")
+            if locked_order and locked_order["symbol"] == sym:
+                send_cancelled_pair_alert(sym, locked_order["direction"])
+                locked_order = None
+            return False
+
+        payout_map[sym] = live_payout
+        payout = live_payout
         entry_ts = compute_entry_timestamp(bar_time)
 
         allowed, reason = can_send_signal(sym, entry_ts, commit=False)
@@ -1156,7 +1182,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         confirm_hits.clear()
 
         log(
-            f"{sym}: FINAL {signal_data['direction']} win={signal_data['win_prob']}% "
+            f"{sym}: FINAL {signal_data['direction']} payout={payout:.0f}% win={signal_data['win_prob']}% "
             f"{signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}"
         )
         return True
