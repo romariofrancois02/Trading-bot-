@@ -58,7 +58,7 @@ MIN_CONFIRM_HITS = 2
 # =====================================================
 
 TOTAL_STRATEGIES = 5
-MIN_STRATEGIES_PASS = 3
+MIN_STRATEGIES_PASS = 2
 
 AUTO_CHART_LOOKBACK = 12
 LEVELS_LOOKBACK = 40
