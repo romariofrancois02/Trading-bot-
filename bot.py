@@ -36,7 +36,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 8
+MIN_STRATEGIES_PASS = 7
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
