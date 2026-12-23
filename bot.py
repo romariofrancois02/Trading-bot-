@@ -85,7 +85,7 @@ MACD_SLOW = 13
 MACD_SIGNAL = 5
 
 # Skip dead/broken 503 OTC symbols
-SKIP_SYMBOLS = {"LBPUSD_otc"}
+SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
 
 # =====================================================
 # PRE-ALERT / CONFIRMATION
@@ -103,6 +103,7 @@ MIN_CONFIRM_HITS = 2
 # =====================================================
 
 LOSS_COOLDOWN_SECONDS = 1800
+SERVER_503_COOLDOWN_SECONDS = 1800
 
 # =====================================================
 # API SETTINGS
@@ -126,9 +127,11 @@ logging.basicConfig(
 )
 
 _thread_local = threading.local()
+_state_lock = threading.Lock()
 
 sent_candles = {}
 pair_cooldown = {}
+symbol_503_until = {}
 
 last_scan_time = time.time()
 
@@ -166,7 +169,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-5of8/3.3",
+            "User-Agent": "RomarioPro-EMA921-5of8/3.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -199,9 +202,26 @@ def format_display_pair(symbol):
     return raw
 
 
+def is_symbol_503_blocked(symbol):
+    s = str(symbol).strip()
+    if s in SKIP_SYMBOLS:
+        return True
+    with _state_lock:
+        until = symbol_503_until.get(s, 0.0)
+    return time.time() < until
+
+
+def register_symbol_503(symbol):
+    s = str(symbol).strip()
+    if not s:
+        return
+    with _state_lock:
+        symbol_503_until[s] = time.time() + SERVER_503_COOLDOWN_SECONDS
+
+
 def is_clean_pair(symbol):
     s = str(symbol).strip()
-    return bool(s) and s not in SKIP_SYMBOLS
+    return bool(s) and not is_symbol_503_blocked(s)
 
 
 def compute_entry_timestamp(bar_time):
@@ -211,20 +231,22 @@ def compute_entry_timestamp(bar_time):
 def can_send_signal(pair, entry_time, commit=False):
     now = time.time()
 
-    if now < pair_cooldown.get(pair, 0):
-        return False, "pair_in_30m_cooldown"
+    with _state_lock:
+        if now < pair_cooldown.get(pair, 0):
+            return False, "pair_in_30m_cooldown"
 
-    if sent_candles.get(pair) == entry_time:
-        return False, "duplicate_candle_blocked"
+        if sent_candles.get(pair) == entry_time:
+            return False, "duplicate_candle_blocked"
 
-    if commit:
-        sent_candles[pair] = entry_time
+        if commit:
+            sent_candles[pair] = entry_time
 
     return True, "ok"
 
 
 def register_loss(pair):
-    pair_cooldown[pair] = time.time() + LOSS_COOLDOWN_SECONDS
+    with _state_lock:
+        pair_cooldown[pair] = time.time() + LOSS_COOLDOWN_SECONDS
 
 
 # =====================================================
@@ -233,7 +255,9 @@ def register_loss(pair):
 
 def api_get(path, params=None, stream=False):
     url = BASE_URL + path
-    attempts = 1 if stream else 4
+    symbol_param = (params or {}).get("symbol", "")
+    is_single_symbol = bool(symbol_param) and ("," not in str(symbol_param))
+    attempts = 1 if stream else (2 if is_single_symbol else 4)
     backoffs = (0.8, 1.5, 2.5)
 
     for attempt in range(1, attempts + 1):
@@ -265,13 +289,18 @@ def api_get(path, params=None, stream=False):
                 response.close()
                 raise StreamRateLimitError("OTCharts rate limit", wait)
 
-            if response.status_code in (502, 503, 504) and attempt < attempts:
+            if response.status_code in (502, 503, 504):
                 status = response.status_code
                 response.close()
-                delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
-                log(f"HTTP {status} {path}; retry in {delay}s")
-                time.sleep(delay)
-                continue
+                if status == 503 and is_single_symbol:
+                    register_symbol_503(symbol_param)
+                    raise RuntimeError(f"503 Server Error for {symbol_param} (cooldown 30m)")
+                if attempt < attempts:
+                    delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
+                    log(f"HTTP {status} {path}; retry in {delay}s")
+                    time.sleep(delay)
+                    continue
+                response.raise_for_status()
 
             response.raise_for_status()
             return response if stream else response.json()
@@ -596,7 +625,7 @@ def calculate_supertrend(candles, period=7, multiplier=2.0):
 
     final_upper = [None] * len(candles)
     final_lower = [None] * len(candles)
-    trend = [1] * len(candles)  # 1 = bullish (green), -1 = bearish (red)
+    trend = [1] * len(candles)
 
     for i in range(period, len(candles)):
         hl2 = (candles[i]["high"] + candles[i]["low"]) / 2.0
@@ -625,9 +654,11 @@ def calculate_supertrend(candles, period=7, multiplier=2.0):
             trend[i] = 1 if candles[i]["close"] > final_upper[i] else -1
 
     last_idx = len(candles) - 1
-    if trend[last_idx] == 1:
+    if trend[last_idx] == 1 and candles[last_idx]["close"] > final_lower[last_idx]:
         return "CALL", final_lower[last_idx]
-    return "PUT", final_upper[last_idx]
+    if trend[last_idx] == -1 and candles[last_idx]["close"] < final_upper[last_idx]:
+        return "PUT", final_upper[last_idx]
+    return None, final_lower[last_idx] if trend[last_idx] == 1 else final_upper[last_idx]
 
 
 # =====================================================
@@ -652,7 +683,6 @@ def calculate_macd_rapid(candles, fast=6, slow=13, signal=5):
     if len(sig_line) < 2:
         return None, 0.0
 
-    sig_offset = len(macd_line) - len(sig_line)
     prev_macd = macd_line[-2]
     curr_macd = macd_line[-1]
     prev_sig = sig_line[-2]
@@ -661,15 +691,10 @@ def calculate_macd_rapid(candles, fast=6, slow=13, signal=5):
     prev_hist = prev_macd - prev_sig
     curr_hist = curr_macd - curr_sig
 
-    # CALL: MACD kwaze anlè Signal + istogram VÈT k ap grandi
     if (prev_macd <= prev_sig and curr_macd > curr_sig) and (curr_hist > 0 and curr_hist > prev_hist):
         return "CALL", curr_hist
-
-    # PUT: MACD kwaze anba Signal + istogram WOUJ k ap desann
     if (prev_macd >= prev_sig and curr_macd < curr_sig) and (curr_hist < 0 and curr_hist < prev_hist):
         return "PUT", curr_hist
-
-    # Kontinyasyon fò si deja kwaze e istogram nan ap grandi/desann
     if curr_macd > curr_sig and curr_hist > 0 and curr_hist > prev_hist:
         return "CALL", curr_hist
     if curr_macd < curr_sig and curr_hist < 0 and curr_hist < prev_hist:
@@ -879,6 +904,8 @@ def get_eligible_symbols():
 
 
 def get_live_payout(symbol):
+    if is_symbol_503_blocked(symbol):
+        return None
     try:
         data = api_get("/v1/symbols", params={"venue": VENUE})
         for item in data.get("symbols", []):
@@ -897,6 +924,9 @@ def get_live_payout(symbol):
 # =====================================================
 
 def get_candles(symbol):
+    if is_symbol_503_blocked(symbol):
+        return []
+
     data = api_get(
         "/v1/candles",
         params={
@@ -932,8 +962,9 @@ def get_candles(symbol):
 def download_all_histories(eligible):
     histories = {}
     ranked = []
+    clean_eligible = [item for item in eligible if is_clean_pair(item["symbol"])]
 
-    log(f"Scanning {len(eligible)} OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
+    log(f"Scanning {len(clean_eligible)} OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
 
     def fetch(item):
         candles = get_candles(item["symbol"])
@@ -942,7 +973,7 @@ def download_all_histories(eligible):
         return enriched, candles
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = {pool.submit(fetch, item): item for item in eligible}
+        futures = {pool.submit(fetch, item): item for item in clean_eligible}
         for future in as_completed(futures):
             try:
                 item, candles = future.result()
@@ -965,6 +996,8 @@ def refresh_ranked_pairs(eligible, histories):
 
     for item in eligible:
         sym = item["symbol"]
+        if not is_clean_pair(sym):
+            continue
         try:
             candles = get_candles(sym)
             if candles:
@@ -1016,7 +1049,10 @@ def finalize_pending_trade(pending, last_prices):
 # =====================================================
 
 def run_live_stream(monitored, histories, current_bars, deadline):
-    symbols = [x["symbol"] for x in monitored]
+    symbols = [x["symbol"] for x in monitored if is_clean_pair(x["symbol"])]
+    if not symbols:
+        return "rescan"
+
     payout_map = {x["symbol"]: x["payout"] for x in monitored}
 
     response = api_get(
@@ -1354,4 +1390,53 @@ def main():
                 break
 
             if status == "rescan":
-                log
+                log("Refreshing pair ranking...")
+                refreshed = refresh_ranked_pairs(eligible, histories)
+                if refreshed:
+                    ranked = refreshed
+                    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
+                    current_bars.clear()
+                last_scan_time = time.time()
+                continue
+
+            reconnects += 1
+            if reconnects > MAX_RECONNECTS:
+                break
+
+            wait = min(7.0, max(2.0, deadline - datetime.now(USER_TZ).timestamp()))
+            log(f"Stream disconnected; reconnecting in {wait:.1f}s")
+            time.sleep(wait)
+
+        except StreamBadRequestError as exc:
+            log(f"Stream rejected request: {exc}")
+            if active_limit > 1:
+                active_limit -= 1
+                time.sleep(1.5)
+                continue
+            break
+
+        except StreamRateLimitError as exc:
+            reconnects += 1
+            if reconnects > MAX_RECONNECTS:
+                break
+            wait = min(exc.retry_after, max(0, deadline - datetime.now(USER_TZ).timestamp()))
+            if wait <= 2:
+                break
+            log(f"Rate limited; waiting {wait}s")
+            time.sleep(wait)
+
+        except Exception as exc:
+            reconnects += 1
+            log(f"Stream error: {exc}")
+            if reconnects > MAX_RECONNECTS:
+                break
+            time.sleep(min(7.0, max(2.0, deadline - datetime.now(USER_TZ).timestamp())))
+
+    log(f"{VERSION} finished")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("Stopped by user")
