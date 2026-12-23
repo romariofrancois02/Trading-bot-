@@ -10,12 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — EMA 9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + SUPERTREND + MACD (6/8)
+# ROMARIO PRO — 10 INDICATORS (7/10)
+# EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 5/8 (ST+MACD)"
+VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -32,10 +33,10 @@ MAX_RECONNECTS = 5
 RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
-MIN_CANDLES = 65
+MIN_CANDLES = 85
 
-TOTAL_STRATEGIES = 8
-MIN_STRATEGIES_PASS = 6
+TOTAL_STRATEGIES = 10
+MIN_STRATEGIES_PASS = 7
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -83,6 +84,16 @@ SUPERTREND_MULTIPLIER = 2.0
 MACD_FAST = 6
 MACD_SLOW = 13
 MACD_SIGNAL = 5
+
+# 9. Ichimoku Cloud (9, 26, 52)
+ICHI_TENKAN = 9
+ICHI_KIJUN = 26
+ICHI_SENKOU_B = 52
+ICHI_SHIFT = 26
+
+# 10. Parabolic SAR (Step: 0.02, Max: 0.2)
+PSAR_STEP = 0.02
+PSAR_MAX = 0.2
 
 # Skip dead/broken 503 OTC symbols
 SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
@@ -169,7 +180,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-5of8/3.4",
+            "User-Agent": "RomarioPro-EMA921-7of10/4.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -355,7 +366,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (5/8 EMA 9/21 + ST + MACD).\n"
+        f"⏳ Siyal final ap tann konfimasyon (7/10 ICHI + PSAR).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -389,6 +400,8 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🌀 STOCH:  K={signal_data['stoch_k']:.1f} D={signal_data['stoch_d']:.1f}\n"
         f"🛡️ SUPERTREND(7,2): {signal_data['supertrend_vote'] or '-'} ({format_price(signal_data['supertrend_val'])})\n"
         f"📶 MACD(6,13,5): {signal_data['macd_vote'] or '-'} (H={signal_data['macd_hist']:.6f})\n"
+        f"☁️ ICHIMOKU: {signal_data['ichi_vote'] or '-'} (T={format_price(signal_data['tenkan'])} K={format_price(signal_data['kijun'])})\n"
+        f"🔵 PSAR(0.02,0.2): {signal_data['psar_vote'] or '-'} ({format_price(signal_data['psar_val'])})\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -704,7 +717,98 @@ def calculate_macd_rapid(candles, fast=6, slow=13, signal=5):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (5/8 EMA 9/21)
+# 9. ICHIMOKU CLOUD (9, 26, 52)
+# =====================================================
+
+def _midpoint(slice_candles):
+    hi = max(c["high"] for c in slice_candles)
+    lo = min(c["low"] for c in slice_candles)
+    return (hi + lo) / 2.0
+
+
+def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26):
+    if len(candles) < senkou_b_p + shift:
+        return None, None, None
+
+    # Current Tenkan & Kijun
+    tenkan = _midpoint(candles[-tenkan_p:])
+    kijun = _midpoint(candles[-kijun_p:])
+
+    # Cloud (Kumo) shifted forward 26 bars -> evaluated at bar index -1 - shift
+    kumo_idx = len(candles) - 1 - shift
+    tenkan_past = _midpoint(candles[kumo_idx - tenkan_p + 1:kumo_idx + 1])
+    kijun_past = _midpoint(candles[kumo_idx - kijun_p + 1:kumo_idx + 1])
+    senkou_a = (tenkan_past + kijun_past) / 2.0
+    senkou_b = _midpoint(candles[kumo_idx - senkou_b_p + 1:kumo_idx + 1])
+
+    cloud_top = max(senkou_a, senkou_b)
+    cloud_bottom = min(senkou_a, senkou_b)
+    close = candles[-1]["close"]
+
+    # Inside the cloud -> box/choppy, no trade vote
+    if cloud_bottom <= close <= cloud_top:
+        return None, tenkan, kijun
+
+    if close > cloud_top and tenkan > kijun:
+        return "CALL", tenkan, kijun
+    if close < cloud_bottom and tenkan < kijun:
+        return "PUT", tenkan, kijun
+
+    return None, tenkan, kijun
+
+
+# =====================================================
+# 10. PARABOLIC SAR (Step: 0.02, Max: 0.2)
+# =====================================================
+
+def calculate_psar(candles, step=0.02, max_af=0.2):
+    if len(candles) < 5:
+        return None, None
+
+    bull = candles[1]["close"] >= candles[0]["close"]
+    af = step
+    ep = candles[0]["high"] if bull else candles[0]["low"]
+    sar = candles[0]["low"] if bull else candles[0]["high"]
+
+    for i in range(1, len(candles)):
+        prev = candles[i - 1]
+        curr = candles[i]
+
+        sar = sar + af * (ep - sar)
+
+        if bull:
+            if curr["low"] < sar:
+                bull = False
+                sar = ep
+                ep = curr["low"]
+                af = step
+            else:
+                if curr["high"] > ep:
+                    ep = curr["high"]
+                    af = min(max_af, af + step)
+                sar = min(sar, prev["low"], curr["low"])
+        else:
+            if curr["high"] > sar:
+                bull = True
+                sar = ep
+                ep = curr["high"]
+                af = step
+            else:
+                if curr["low"] < ep:
+                    ep = curr["low"]
+                    af = min(max_af, af + step)
+                sar = max(sar, prev["high"], curr["high"])
+
+    last_close = candles[-1]["close"]
+    if bull and sar < last_close:
+        return "CALL", sar
+    if (not bull) and sar > last_close:
+        return "PUT", sar
+    return None, sar
+
+
+# =====================================================
+# MAIN SIGNAL EVALUATION (7/10 EMA 9/21)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -726,6 +830,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     stoch = calculate_stochastic_5_3_3(candles)
     st_vote, st_val = calculate_supertrend(candles, SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER)
     macd_vote, macd_hist = calculate_macd_rapid(candles, MACD_FAST, MACD_SLOW, MACD_SIGNAL)
+    ichi_vote, tenkan, kijun = calculate_ichimoku(candles, ICHI_TENKAN, ICHI_KIJUN, ICHI_SENKOU_B, ICHI_SHIFT)
+    psar_vote, psar_val = calculate_psar(candles, PSAR_STEP, PSAR_MAX)
 
     if (
         not ema9_series
@@ -736,6 +842,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         or bb is None
         or stoch is None
         or st_val is None
+        or tenkan is None
+        or psar_val is None
     ):
         return None, "missing_indicator"
 
@@ -785,6 +893,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "STOCH": vote_rule(stoch_call, stoch_put),
         "ST7_2": st_vote,
         "MACD": macd_vote,
+        "ICHI": ichi_vote,
+        "PSAR": psar_vote,
     }
 
     call_votes = sum(v == "CALL" for v in votes.values())
@@ -836,11 +946,16 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "supertrend_val": st_val,
         "macd_vote": macd_vote,
         "macd_hist": macd_hist,
+        "ichi_vote": ichi_vote,
+        "tenkan": tenkan,
+        "kijun": kijun,
+        "psar_vote": psar_vote,
+        "psar_val": psar_val,
     }, (
         f"VALID_{direction} | win={prob_int}% ({grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
         f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} "
-        f"POC30={format_price(poc30)} RSI={rsi_curr:.2f} ADX={adx:.2f} "
-        f"ST={st_vote} MACD={macd_vote or '-'}"
+        f"ADX={adx:.2f} ST={st_vote} MACD={macd_vote or '-'} "
+        f"ICHI={ichi_vote or '-'} PSAR={psar_vote or '-'}"
     )
 
 
@@ -1351,6 +1466,7 @@ def main():
         f"RSI{RSI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
         f"BB({BB_PERIOD},{BB_STD_DEV}) | STOCH({STOCH_K_PERIOD},{STOCH_SMOOTH_K},{STOCH_D_PERIOD}) | "
         f"ST({SUPERTREND_PERIOD},{SUPERTREND_MULTIPLIER}) | MACD({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL}) | "
+        f"ICHI({ICHI_TENKAN},{ICHI_KIJUN},{ICHI_SENKOU_B}) | PSAR({PSAR_STEP},{PSAR_MAX}) | "
         f"min payout {MIN_PAYOUT:.0f}%"
     )
 
