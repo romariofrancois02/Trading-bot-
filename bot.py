@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — EMA 9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + SUPERTREND + MACD (5/8)
+# ROMARIO PRO — EMA 9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + SUPERTREND + MACD (6/8)
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
@@ -35,7 +35,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 65
 
 TOTAL_STRATEGIES = 8
-MIN_STRATEGIES_PASS = 5
+MIN_STRATEGIES_PASS = 6
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
