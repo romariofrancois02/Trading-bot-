@@ -10,13 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (8/10)
-# EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
+# ROMARIO PRO — 12 INDICATORS (10/12)
+# EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR + CCI + W%R
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR)"
+VERSION = "ROMARIO PRO EMA9-21 10/12 (CCI+W%R)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -35,8 +35,8 @@ RESCAN_INTERVAL = 120
 CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
-TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 8
+TOTAL_STRATEGIES = 12
+MIN_STRATEGIES_PASS = 10
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -94,6 +94,17 @@ ICHI_SHIFT = 26
 # 10. Parabolic SAR (Step: 0.02, Max: 0.2)
 PSAR_STEP = 0.02
 PSAR_MAX = 0.2
+
+# 11. CCI (Period: 14, +100 / -100)
+CCI_PERIOD = 14
+CCI_CONSTANT = 0.015
+CCI_UPPER = 100.0
+CCI_LOWER = -100.0
+
+# 12. Williams %R (Period: 14, -20 / -80)
+WILLIAMS_R_PERIOD = 14
+WILLIAMS_R_UPPER = -20.0
+WILLIAMS_R_LOWER = -80.0
 
 # Skip dead/broken 503 OTC symbols
 SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
@@ -180,7 +191,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of10/4.0",
+            "User-Agent": "RomarioPro-EMA921-10of12/5.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -366,7 +377,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (7/10 ICHI + PSAR).\n"
+        f"⏳ Siyal final ap tann konfimasyon (10/12 CCI + W%R).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -402,6 +413,8 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"📶 MACD(6,13,5): {signal_data['macd_vote'] or '-'} (H={signal_data['macd_hist']:.6f})\n"
         f"☁️ ICHIMOKU: {signal_data['ichi_vote'] or '-'} (T={format_price(signal_data['tenkan'])} K={format_price(signal_data['kijun'])})\n"
         f"🔵 PSAR(0.02,0.2): {signal_data['psar_vote'] or '-'} ({format_price(signal_data['psar_val'])})\n"
+        f"📐 CCI(14): {signal_data['cci_vote'] or '-'} ({signal_data['cci_prev']:.1f} → {signal_data['cci_curr']:.1f})\n"
+        f"📉 W%R(14): {signal_data['wr_vote'] or '-'} ({signal_data['wr_prev']:.1f} → {signal_data['wr_curr']:.1f})\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -730,11 +743,9 @@ def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26)
     if len(candles) < senkou_b_p + shift:
         return None, None, None
 
-    # Current Tenkan & Kijun
     tenkan = _midpoint(candles[-tenkan_p:])
     kijun = _midpoint(candles[-kijun_p:])
 
-    # Cloud (Kumo) shifted forward 26 bars -> evaluated at bar index -1 - shift
     kumo_idx = len(candles) - 1 - shift
     tenkan_past = _midpoint(candles[kumo_idx - tenkan_p + 1:kumo_idx + 1])
     kijun_past = _midpoint(candles[kumo_idx - kijun_p + 1:kumo_idx + 1])
@@ -745,7 +756,6 @@ def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26)
     cloud_bottom = min(senkou_a, senkou_b)
     close = candles[-1]["close"]
 
-    # Inside the cloud -> box/choppy, no trade vote
     if cloud_bottom <= close <= cloud_top:
         return None, tenkan, kijun
 
@@ -808,7 +818,79 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (7/10 EMA 9/21)
+# 11. CCI (Period: 14, +100 / -100)
+# =====================================================
+
+def calculate_cci(candles, period=14):
+    if len(candles) < period + 1:
+        return None, None, None
+
+    typical = [(c["high"] + c["low"] + c["close"]) / 3.0 for c in candles]
+    series = []
+
+    for i in range(period - 1, len(typical)):
+        window = typical[i - period + 1:i + 1]
+        sma = sum(window) / period
+        mean_dev = sum(abs(x - sma) for x in window) / period
+        if mean_dev == 0:
+            series.append(0.0)
+        else:
+            series.append((typical[i] - sma) / (CCI_CONSTANT * mean_dev))
+
+    if len(series) < 2:
+        return None, None, None
+
+    prev_cci = series[-2]
+    curr_cci = series[-1]
+
+    call_ok = (prev_cci <= 0.0 and curr_cci > 0.0) or (prev_cci < CCI_LOWER and curr_cci >= CCI_LOWER)
+    put_ok = (prev_cci >= 0.0 and curr_cci < 0.0) or (prev_cci > CCI_UPPER and curr_cci <= CCI_UPPER)
+
+    if call_ok and not put_ok:
+        return "CALL", prev_cci, curr_cci
+    if put_ok and not call_ok:
+        return "PUT", prev_cci, curr_cci
+    return None, prev_cci, curr_cci
+
+
+# =====================================================
+# 12. WILLIAMS %R (Period: 14, -20 / -80)
+# =====================================================
+
+def calculate_williams_r(candles, period=14):
+    if len(candles) < period + 1:
+        return None, None, None
+
+    series = []
+    for i in range(period - 1, len(candles)):
+        window = candles[i - period + 1:i + 1]
+        highest = max(c["high"] for c in window)
+        lowest = min(c["low"] for c in window)
+        denom = highest - lowest
+        if denom == 0:
+            series.append(-50.0)
+        else:
+            wr = ((highest - candles[i]["close"]) / denom) * -100.0
+            series.append(wr)
+
+    if len(series) < 2:
+        return None, None, None
+
+    prev_wr = series[-2]
+    curr_wr = series[-1]
+
+    call_ok = prev_wr < WILLIAMS_R_LOWER and curr_wr >= WILLIAMS_R_LOWER
+    put_ok = prev_wr > WILLIAMS_R_UPPER and curr_wr <= WILLIAMS_R_UPPER
+
+    if call_ok and not put_ok:
+        return "CALL", prev_wr, curr_wr
+    if put_ok and not call_ok:
+        return "PUT", prev_wr, curr_wr
+    return None, prev_wr, curr_wr
+
+
+# =====================================================
+# MAIN SIGNAL EVALUATION (10/12 EMA 9/21)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -832,6 +914,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     macd_vote, macd_hist = calculate_macd_rapid(candles, MACD_FAST, MACD_SLOW, MACD_SIGNAL)
     ichi_vote, tenkan, kijun = calculate_ichimoku(candles, ICHI_TENKAN, ICHI_KIJUN, ICHI_SENKOU_B, ICHI_SHIFT)
     psar_vote, psar_val = calculate_psar(candles, PSAR_STEP, PSAR_MAX)
+    cci_vote, cci_prev, cci_curr = calculate_cci(candles, CCI_PERIOD)
+    wr_vote, wr_prev, wr_curr = calculate_williams_r(candles, WILLIAMS_R_PERIOD)
 
     if (
         not ema9_series
@@ -844,6 +928,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         or st_val is None
         or tenkan is None
         or psar_val is None
+        or cci_curr is None
+        or wr_curr is None
     ):
         return None, "missing_indicator"
 
@@ -895,6 +981,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "MACD": macd_vote,
         "ICHI": ichi_vote,
         "PSAR": psar_vote,
+        "CCI": cci_vote,
+        "WR": wr_vote,
     }
 
     call_votes = sum(v == "CALL" for v in votes.values())
@@ -951,11 +1039,15 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "kijun": kijun,
         "psar_vote": psar_vote,
         "psar_val": psar_val,
+        "cci_vote": cci_vote,
+        "cci_prev": cci_prev,
+        "cci_curr": cci_curr,
+        "wr_vote": wr_vote,
+        "wr_prev": wr_prev,
+        "wr_curr": wr_curr,
     }, (
         f"VALID_{direction} | win={prob_int}% ({grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
-        f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} "
-        f"ADX={adx:.2f} ST={st_vote} MACD={macd_vote or '-'} "
-        f"ICHI={ichi_vote or '-'} PSAR={psar_vote or '-'}"
+        f"CCI={cci_vote or '-'} WR={wr_vote or '-'} ST={st_vote} MACD={macd_vote or '-'}"
     )
 
 
@@ -1467,7 +1559,7 @@ def main():
         f"BB({BB_PERIOD},{BB_STD_DEV}) | STOCH({STOCH_K_PERIOD},{STOCH_SMOOTH_K},{STOCH_D_PERIOD}) | "
         f"ST({SUPERTREND_PERIOD},{SUPERTREND_MULTIPLIER}) | MACD({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL}) | "
         f"ICHI({ICHI_TENKAN},{ICHI_KIJUN},{ICHI_SENKOU_B}) | PSAR({PSAR_STEP},{PSAR_MAX}) | "
-        f"min payout {MIN_PAYOUT:.0f}%"
+        f"CCI({CCI_PERIOD}) | WR({WILLIAMS_R_PERIOD}) | min payout {MIN_PAYOUT:.0f}%"
     )
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
