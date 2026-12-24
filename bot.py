@@ -10,13 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (7/10) + VETO FILTERS
+# ROMARIO PRO — 10 INDICATORS + RSI VETO ONLY
 # EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR+VETO)"
+VERSION = "ROMARIO PRO EMA9-21 (ICHI+PSAR+RSI_VETO)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -36,19 +36,14 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 7
+MIN_STRATEGIES_PASS = 6
 
 # =====================================================
-# VETO FILTERS (PWOTEKSYON FATIG & FÒS MACHE)
+# VETO FILTER — RSI SELAMAN
 # =====================================================
 
 VETO_RSI_CALL_MAX = 63.0
-VETO_STOCH_CALL_MAX = 78.0
 VETO_RSI_PUT_MIN = 37.0
-VETO_STOCH_PUT_MIN = 22.0
-
-VETO_ADX_MIN = 23.5
-VETO_ADX_MAX = 40.0
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -192,7 +187,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of10/4.0",
+            "User-Agent": "RomarioPro-EMA921-RSIVeto/4.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -378,7 +373,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (7/10 ICHI + PSAR + VETO).\n"
+        f"⏳ Siyal final ap tann konfimasyon (ICHI + PSAR + RSI VETO).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -817,31 +812,19 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 
 
 # =====================================================
-# VETO EVALUATION
+# VETO EVALUATION — RSI SELAMAN
 # =====================================================
 
-def check_veto_filters(direction, rsi_curr, stoch_k, adx):
-    if adx < VETO_ADX_MIN or adx > VETO_ADX_MAX:
-        return f"VETO_ADX_RANGE (ADX={adx:.1f} outside {VETO_ADX_MIN:.1f}-{VETO_ADX_MAX:.1f})"
-
-    if direction == "CALL":
-        if rsi_curr > VETO_RSI_CALL_MAX or stoch_k > VETO_STOCH_CALL_MAX:
-            return (
-                f"VETO_RSI_EXTREME (CALL blocked: RSI={rsi_curr:.1f}>{VETO_RSI_CALL_MAX:.1f} "
-                f"or Stoch={stoch_k:.1f}>{VETO_STOCH_CALL_MAX:.1f})"
-            )
-    elif direction == "PUT":
-        if rsi_curr < VETO_RSI_PUT_MIN or stoch_k < VETO_STOCH_PUT_MIN:
-            return (
-                f"VETO_RSI_EXTREME (PUT blocked: RSI={rsi_curr:.1f}<{VETO_RSI_PUT_MIN:.1f} "
-                f"or Stoch={stoch_k:.1f}<{VETO_STOCH_PUT_MIN:.1f})"
-            )
-
+def check_veto_filters(direction, rsi_curr):
+    if direction == "CALL" and rsi_curr > VETO_RSI_CALL_MAX:
+        return f"VETO_RSI (CALL blocked: RSI={rsi_curr:.1f}>{VETO_RSI_CALL_MAX:.1f})"
+    if direction == "PUT" and rsi_curr < VETO_RSI_PUT_MIN:
+        return f"VETO_RSI (PUT blocked: RSI={rsi_curr:.1f}<{VETO_RSI_PUT_MIN:.1f})"
     return None
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (7/10 EMA 9/21 + VETO)
+# MAIN SIGNAL EVALUATION (10 INDICATORS + RSI VETO)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -942,12 +925,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} | ADX={adx:.1f}"
 
-    if direction == "CALL" and votes.get("PSAR") == "PUT":
-        return None, f"BLOCKED_BY_PSAR | dir=CALL PSAR=PUT | votes={passed}/{TOTAL_STRATEGIES}"
-    if direction == "PUT" and votes.get("PSAR") == "CALL":
-        return None, f"BLOCKED_BY_PSAR | dir=PUT PSAR=CALL | votes={passed}/{TOTAL_STRATEGIES}"
-
-    veto_reason = check_veto_filters(direction, rsi_curr, curr_k, adx)
+    veto_reason = check_veto_filters(direction, rsi_curr)
     if veto_reason:
         return None, f"BLOCKED_BY_VETO | {veto_reason} | dir={direction} votes={passed}/{TOTAL_STRATEGIES}"
 
@@ -1024,7 +1002,7 @@ def score_setup_quality(candles):
         score += 25.0
     if rsi_s and (RSI_PUT_MIN <= rsi_s[-1] <= RSI_CALL_MAX):
         score += 25.0
-    if adx is not None and (VETO_ADX_MIN <= adx <= VETO_ADX_MAX):
+    if adx is not None and (ADX_MIN <= adx <= ADX_MAX):
         score += 30.0
     return round(score, 2)
 
@@ -1504,9 +1482,7 @@ def main():
 
     log(
         f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} | "
-        f"VETO_RSI(CALL<{VETO_RSI_CALL_MAX},PUT>{VETO_RSI_PUT_MIN}) "
-        f"VETO_STOCH(CALL<{VETO_STOCH_CALL_MAX},PUT>{VETO_STOCH_PUT_MIN}) "
-        f"VETO_ADX({VETO_ADX_MIN}-{VETO_ADX_MAX}) | "
+        f"VETO_RSI(CALL<{VETO_RSI_CALL_MAX},PUT>{VETO_RSI_PUT_MIN}) | "
         f"EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} | POC{POC30_PERIOD} | "
         f"RSI{RSI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
         f"BB({BB_PERIOD},{BB_STD_DEV}) | STOCH({STOCH_K_PERIOD},{STOCH_SMOOTH_K},{STOCH_D_PERIOD}) | "
