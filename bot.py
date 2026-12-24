@@ -942,6 +942,11 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} | ADX={adx:.1f}"
 
+    if direction == "CALL" and votes.get("PSAR") == "PUT":
+        return None, f"BLOCKED_BY_PSAR | dir=CALL PSAR=PUT | votes={passed}/{TOTAL_STRATEGIES}"
+    if direction == "PUT" and votes.get("PSAR") == "CALL":
+        return None, f"BLOCKED_BY_PSAR | dir=PUT PSAR=CALL | votes={passed}/{TOTAL_STRATEGIES}"
+
     veto_reason = check_veto_filters(direction, rsi_curr, curr_k, adx)
     if veto_reason:
         return None, f"BLOCKED_BY_VETO | {veto_reason} | dir={direction} votes={passed}/{TOTAL_STRATEGIES}"
