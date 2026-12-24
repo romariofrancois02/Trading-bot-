@@ -30,7 +30,7 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 120
+RESCAN_INTERVAL = 90
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 85
@@ -99,10 +99,10 @@ SKIP_SYMBOLS = {
 # =====================================================
 
 PRE_ALERT_MAX = 20.0
-PRE_ALERT_MIN = 10.0
+PRE_ALERT_MIN = 6.0
 
 CONFIRM_WINDOW_MAX = 3.0
-CONFIRM_WINDOW_MIN = 2.0
+CONFIRM_WINDOW_MIN = 0.0
 MIN_CONFIRM_HITS = 2
 
 # =====================================================
