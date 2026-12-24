@@ -36,7 +36,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 8
+MIN_STRATEGIES_PASS = 7
 
 # =====================================================
 # VETO FILTERS (PWOTEKSYON FATIG & FÒS MACHE)
@@ -114,8 +114,8 @@ SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
 # PRE-ALERT / CONFIRMATION
 # =====================================================
 
-PRE_ALERT_MAX = 20.0
-PRE_ALERT_MIN = 10.0
+PRE_ALERT_MAX = 22.0
+PRE_ALERT_MIN = 7.0
 
 CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 2.0
