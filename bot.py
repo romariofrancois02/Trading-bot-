@@ -11,12 +11,12 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — 10 INDICATORS (7/10)
-# EMA9/21 + POC30 + CCI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
+# EMA9/21 + POC30 + CCI14 + ADX14 + BB + WR14 + ST + MACD + ICHIMOKU + PSAR
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 7/10 (CCI+ICHI+PSAR+MACD-HIST)"
+VERSION = "ROMARIO PRO EMA9-21 7/10 (CCI+WR14+ICHI+PSAR+MACD-HIST)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -36,7 +36,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 9
+MIN_STRATEGIES_PASS = 7
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -65,12 +65,8 @@ BB_PERIOD = 20
 BB_STD_DEV = 2.0
 BB_TOUCH_TOLERANCE = 0.0018
 
-# 6. Stochastic (5, 3, 3)
-STOCH_K_PERIOD = 5
-STOCH_SMOOTH_K = 3
-STOCH_D_PERIOD = 3
-STOCH_OVERSOLD = 20.0
-STOCH_OVERBOUGHT = 80.0
+# 6. Williams %R (14) (replaces STOCH 5,3,3)
+WR_PERIOD = 14
 
 # 7. Supertrend (7, 2)
 SUPERTREND_PERIOD = 7
@@ -177,7 +173,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of10/4.2",
+            "User-Agent": "RomarioPro-EMA921-7of10/4.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -363,7 +359,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (7/10 CCI + ICHI + PSAR + MACD Hist).\n"
+        f"⏳ Siyal final ap tann konfimasyon (7/10 CCI + WR14 + ICHI + PSAR + MACD Hist).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -394,7 +390,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"📉 CCI14:  {signal_data['cci14']:.2f} (prev {signal_data['cci_prev']:.2f})\n"
         f"💪 ADX14:  {signal_data['adx14']:.2f}\n"
         f"🎈 BB(20,2): {format_price(signal_data['bb_lower'])} / {format_price(signal_data['bb_upper'])}\n"
-        f"🌀 STOCH:  K={signal_data['stoch_k']:.1f} D={signal_data['stoch_d']:.1f}\n"
+        f"🌀 WR14:   {signal_data['wr14']:.1f} (prev {signal_data['wr_prev']:.1f})\n"
         f"🛡️ SUPERTREND(7,2): {signal_data['supertrend_vote'] or '-'} ({format_price(signal_data['supertrend_val'])})\n"
         f"📶 MACD(6,13,5): {signal_data['macd_vote'] or '-'} | {signal_data['macd_hist_state']} (H={signal_data['macd_hist']:.6f})\n"
         f"☁️ ICHIMOKU: {signal_data['ichi_vote'] or '-'} (T={format_price(signal_data['tenkan'])} K={format_price(signal_data['kijun'])})\n"
@@ -558,42 +554,25 @@ def calculate_bollinger_bands(candles, period=20, std_dev=2.0):
     return mid - (std_dev * sd), mid, mid + (std_dev * sd)
 
 
-def calculate_stochastic_5_3_3(candles):
-    min_needed = STOCH_K_PERIOD + STOCH_SMOOTH_K + STOCH_D_PERIOD
-    if len(candles) < min_needed:
+# =====================================================
+# 6. WILLIAMS %R (14) (replaces STOCH 5,3,3)
+# =====================================================
+
+def calculate_williams_r(candles, period=14):
+    if len(candles) < period + 1:
         return None
 
-    raw_k = []
-    for i in range(STOCH_K_PERIOD - 1, len(candles)):
-        window = candles[i - STOCH_K_PERIOD + 1:i + 1]
-        lowest_low = min(c["low"] for c in window)
-        highest_high = max(c["high"] for c in window)
+    def wr_at(slice_candles):
+        highest_high = max(c["high"] for c in slice_candles)
+        lowest_low = min(c["low"] for c in slice_candles)
         denom = highest_high - lowest_low
         if denom <= 0:
-            raw_k.append(50.0)
-        else:
-            raw_k.append(((candles[i]["close"] - lowest_low) / denom) * 100.0)
+            return -50.0
+        return ((highest_high - slice_candles[-1]["close"]) / denom) * -100.0
 
-    if len(raw_k) < STOCH_SMOOTH_K:
-        return None
-
-    k_smooth = [
-        sum(raw_k[i - STOCH_SMOOTH_K + 1:i + 1]) / STOCH_SMOOTH_K
-        for i in range(STOCH_SMOOTH_K - 1, len(raw_k))
-    ]
-
-    if len(k_smooth) < STOCH_D_PERIOD + 1:
-        return None
-
-    d_line = [
-        sum(k_smooth[i - STOCH_D_PERIOD + 1:i + 1]) / STOCH_D_PERIOD
-        for i in range(STOCH_D_PERIOD - 1, len(k_smooth))
-    ]
-
-    if len(d_line) < 2:
-        return None
-
-    return k_smooth[-2], k_smooth[-1], d_line[-2], d_line[-1]
+    prev_wr = wr_at(candles[-period - 1:-1])
+    curr_wr = wr_at(candles[-period:])
+    return prev_wr, curr_wr
 
 
 # =====================================================
@@ -821,7 +800,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     adx = calculate_adx(candles, ADX_PERIOD)
     poc30 = calculate_poc(candles[:-1], POC30_PERIOD)
     bb = calculate_bollinger_bands(candles, BB_PERIOD, BB_STD_DEV)
-    stoch = calculate_stochastic_5_3_3(candles)
+    wr = calculate_williams_r(candles, WR_PERIOD)
     st_vote, st_val = calculate_supertrend(candles, SUPERTREND_PERIOD, SUPERTREND_MULTIPLIER)
     macd_vote, macd_hist, macd_hist_state = calculate_macd_rapid(candles, MACD_FAST, MACD_SLOW, MACD_SIGNAL)
     ichi_vote, tenkan, kijun = calculate_ichimoku(candles, ICHI_TENKAN, ICHI_KIJUN, ICHI_SENKOU_B, ICHI_SHIFT)
@@ -835,7 +814,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         or adx is None
         or poc30 is None
         or bb is None
-        or stoch is None
+        or wr is None
         or st_val is None
         or tenkan is None
         or psar_val is None
@@ -845,7 +824,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     ema9 = ema9_series[-1]
     ema21 = ema21_series[-1]
     bb_lower, bb_mid, bb_upper = bb
-    prev_k, curr_k, prev_d, curr_d = stoch
+    prev_wr, curr_wr = wr
 
     last = candles[-1]
     is_green = last["close"] > last["open"]
@@ -874,8 +853,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     bb_call = (last["low"] <= bb_lower * (1.0 + BB_TOUCH_TOLERANCE)) and is_green
     bb_put = (last["high"] >= bb_upper * (1.0 - BB_TOUCH_TOLERANCE)) and is_red
 
-    stoch_call = (prev_k <= prev_d) and (curr_k > curr_d) and (prev_k <= STOCH_OVERSOLD + 10.0 or curr_k <= STOCH_OVERSOLD + 20.0)
-    stoch_put = (prev_k >= prev_d) and (curr_k < curr_d) and (prev_k >= STOCH_OVERBOUGHT - 10.0 or curr_k >= STOCH_OVERBOUGHT - 20.0)
+    wr_call = (curr_wr > prev_wr) and (curr_wr >= -80.0) and (prev_wr <= -50.0 or curr_wr > -50.0)
+    wr_put = (curr_wr < prev_wr) and (curr_wr <= -20.0) and (prev_wr >= -50.0 or curr_wr < -50.0)
 
     votes = {
         "EMA9_21": vote_rule(ema_call, ema_put),
@@ -883,7 +862,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "CCI14": vote_rule(cci_call, cci_put),
         "ADX14": vote_rule(adx_call, adx_put),
         "BB20": vote_rule(bb_call, bb_put),
-        "STOCH": vote_rule(stoch_call, stoch_put),
+        "WR14": vote_rule(wr_call, wr_put),
         "ST7_2": st_vote,
         "MACD": macd_vote,
         "ICHI": ichi_vote,
@@ -937,8 +916,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "adx14": adx,
         "bb_lower": bb_lower,
         "bb_upper": bb_upper,
-        "stoch_k": curr_k,
-        "stoch_d": curr_d,
+        "wr14": curr_wr,
+        "wr_prev": prev_wr,
         "supertrend_vote": st_vote,
         "supertrend_val": st_val,
         "macd_vote": macd_vote,
@@ -951,7 +930,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "psar_val": psar_val,
     }, (
         f"VALID_{direction} | win={prob_int}% ({grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
-        f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} CCI={cci_curr:.1f} "
+        f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} CCI={cci_curr:.1f} WR={curr_wr:.1f} "
         f"ADX={adx:.2f} ST={st_vote} MACD={macd_vote or '-'}({macd_hist_state}) "
         f"ICHI={ichi_vote or '-'} PSAR={psar_vote or '-'}"
     )
@@ -1462,7 +1441,7 @@ def main():
         f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} | "
         f"EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} | POC{POC30_PERIOD} | "
         f"CCI{CCI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
-        f"BB({BB_PERIOD},{BB_STD_DEV}) | STOCH({STOCH_K_PERIOD},{STOCH_SMOOTH_K},{STOCH_D_PERIOD}) | "
+        f"BB({BB_PERIOD},{BB_STD_DEV}) | WR{WR_PERIOD} | "
         f"ST({SUPERTREND_PERIOD},{SUPERTREND_MULTIPLIER}) | MACD({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL}) | "
         f"ICHI({ICHI_TENKAN},{ICHI_KIJUN},{ICHI_SENKOU_B}) | PSAR({PSAR_STEP},{PSAR_MAX}) | "
         f"min payout {MIN_PAYOUT:.0f}%"
