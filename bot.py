@@ -13,11 +13,12 @@ from datetime import datetime, timezone, timedelta
 # =====================================================
 # ROMARIO PRO — 10 INDICATORS (8/10)
 # HMA9/21 + VWAP30 + CCI14 + CHOP14 + KC20 + WR14 + DON14 + PPO6/13/5 + KIJUN_CHIKOU + ATR_STOP
+# + Anti-Whipsaw Flip + Exhaustion Wick Guard + Direction Lock Guard
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 8/10 (HMA+VWAP+CCI+CHOP+KC+WR14+DON+PPO+KUMO+ATR)"
+VERSION = "ROMARIO PRO 8/10 (HMA+VWAP+CCI+CHOP+KC+WR14+DON+PPO+KUMO+ATR+ANTI-FLIP)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -86,10 +87,12 @@ CHIKOU_SHIFT = 26
 ATR_STOP_PERIOD = 10
 ATR_STOP_MULT = 2.0
 
-# Entry quality guards (avoid late / exhausted entries)
+# Entry quality & anti-reversal guards
 MAX_CHASE_DIST = 0.0018
 WR_CALL_MAX_EXTREME = -5.0
 WR_PUT_MIN_EXTREME = -95.0
+WHIPSAW_LOOKBACK = 4
+EXHAUSTION_WICK_RATIO = 1.8
 
 # Skip dead/broken 503 OTC symbols
 SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
@@ -176,7 +179,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-8of10/5.0",
+            "User-Agent": "RomarioPro-8of10/5.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -362,7 +365,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon ({MIN_STRATEGIES_PASS}/10 PPO + CHOP + HMA).\n"
+        f"⏳ Siyal final ap tann konfimasyon ({MIN_STRATEGIES_PASS}/10 PPO + CHOP + HMA + Anti-Flip).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -423,7 +426,7 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# INDICATORS
+# INDICATORS & ANTI-REVERSAL FILTERS
 # =====================================================
 
 def calculate_ema_series(values, period):
@@ -652,6 +655,32 @@ def calculate_atr_trailing_stop(candles, period=10, mult=2.0):
     return None, last_close
 
 
+def is_whipsaw_flip(candles, lookback=4):
+    if len(candles) < lookback + 1:
+        return False
+    dirs = []
+    for c in candles[-lookback:]:
+        if c["close"] > c["open"]:
+            dirs.append("G")
+        elif c["close"] < c["open"]:
+            dirs.append("R")
+        else:
+            dirs.append("F")
+    return all(dirs[i] != dirs[i - 1] and dirs[i] != "F" for i in range(1, len(dirs)))
+
+
+def has_exhaustion_wick(candle, direction, ratio=1.8):
+    body = max(abs(candle["close"] - candle["open"]), 1e-9)
+    lower_wick = min(candle["open"], candle["close"]) - candle["low"]
+    upper_wick = candle["high"] - max(candle["open"], candle["close"])
+
+    if direction == "PUT" and lower_wick > body * ratio:
+        return True
+    if direction == "CALL" and upper_wick > body * ratio:
+        return True
+    return False
+
+
 # =====================================================
 # MAIN SIGNAL EVALUATION (8/10)
 # =====================================================
@@ -760,7 +789,13 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     else:
         return None, f"NO_SETUP | CALL={call_votes} PUT={put_votes} | CHOP={chop14:.1f}"
 
-    # Chase Trap guard (avoid entering too far from HMA9)
+    # Anti-reversal guards
+    if is_whipsaw_flip(candles, lookback=WHIPSAW_LOOKBACK):
+        return None, f"WHIPSAW_FLIP_BLOCKED_{direction}"
+
+    if has_exhaustion_wick(last, direction, ratio=EXHAUSTION_WICK_RATIO):
+        return None, f"EXHAUSTION_WICK_BLOCKED_{direction}"
+
     chase_dist = abs(last["close"] - hma9) / max(abs(hma9), 1e-9)
     if chase_dist > MAX_CHASE_DIST:
         return None, f"CHASE_TRAP_{direction} | dist={chase_dist:.5f}"
@@ -1149,7 +1184,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         compute_entry_timestamp(closed_bar["time"]),
                         confirm_hits=hits
                     )
-                    if signal and hits >= MIN_CONFIRM_HITS:
+                    if signal and signal["direction"] == locked_order["direction"] and hits >= MIN_CONFIRM_HITS:
                         if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
                             active_trade["entry_price"] = price
                     else:
@@ -1189,6 +1224,14 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 window = build_live_window(symbol, histories, current)
                 signal, diag = evaluate_candles_pullback(window, symbol, compute_entry_timestamp(current["time"]), confirm_hits=next_hits)
                 if signal:
+                    # Block direction flip on the same candle
+                    if locked_order and locked_order["symbol"] == symbol and signal["direction"] != locked_order["direction"]:
+                        log(f"{symbol}: direction flip blocked ({locked_order['direction']} -> {signal['direction']})")
+                        send_cancelled_pair_alert(symbol, locked_order["direction"])
+                        locked_order = None
+                        current["final_verified"] = True
+                        continue
+
                     key = (symbol, current["time"], signal["direction"])
                     confirm_hits[key] = confirm_hits.get(key, 0) + 1
                     if confirm_hits[key] >= MIN_CONFIRM_HITS:
