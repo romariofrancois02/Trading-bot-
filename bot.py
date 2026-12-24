@@ -10,13 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS + RSI VETO ONLY
+# ROMARIO PRO — 10 INDICATORS (7/10)
 # EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 (ICHI+PSAR+RSI_VETO)"
+VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -30,20 +30,13 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 8
-
-# =====================================================
-# VETO FILTER — RSI SELAMAN
-# =====================================================
-
-VETO_RSI_CALL_MAX = 63.0
-VETO_RSI_PUT_MIN = 37.0
+MIN_STRATEGIES_PASS = 7
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -109,8 +102,8 @@ SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
 # PRE-ALERT / CONFIRMATION
 # =====================================================
 
-PRE_ALERT_MAX = 22.0
-PRE_ALERT_MIN = 7.0
+PRE_ALERT_MAX = 20.0
+PRE_ALERT_MIN = 10.0
 
 CONFIRM_WINDOW_MAX = 3.0
 CONFIRM_WINDOW_MIN = 2.0
@@ -187,7 +180,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-RSIVeto/4.1",
+            "User-Agent": "RomarioPro-EMA921-7of10/4.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -373,7 +366,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (ICHI + PSAR + RSI VETO).\n"
+        f"⏳ Siyal final ap tann konfimasyon (7/10 ICHI + PSAR).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -737,9 +730,11 @@ def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26)
     if len(candles) < senkou_b_p + shift:
         return None, None, None
 
+    # Current Tenkan & Kijun
     tenkan = _midpoint(candles[-tenkan_p:])
     kijun = _midpoint(candles[-kijun_p:])
 
+    # Cloud (Kumo) shifted forward 26 bars -> evaluated at bar index -1 - shift
     kumo_idx = len(candles) - 1 - shift
     tenkan_past = _midpoint(candles[kumo_idx - tenkan_p + 1:kumo_idx + 1])
     kijun_past = _midpoint(candles[kumo_idx - kijun_p + 1:kumo_idx + 1])
@@ -750,6 +745,7 @@ def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26)
     cloud_bottom = min(senkou_a, senkou_b)
     close = candles[-1]["close"]
 
+    # Inside the cloud -> box/choppy, no trade vote
     if cloud_bottom <= close <= cloud_top:
         return None, tenkan, kijun
 
@@ -812,19 +808,7 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 
 
 # =====================================================
-# VETO EVALUATION — RSI SELAMAN
-# =====================================================
-
-def check_veto_filters(direction, rsi_curr):
-    if direction == "CALL" and rsi_curr > VETO_RSI_CALL_MAX:
-        return f"VETO_RSI (CALL blocked: RSI={rsi_curr:.1f}>{VETO_RSI_CALL_MAX:.1f})"
-    if direction == "PUT" and rsi_curr < VETO_RSI_PUT_MIN:
-        return f"VETO_RSI (PUT blocked: RSI={rsi_curr:.1f}<{VETO_RSI_PUT_MIN:.1f})"
-    return None
-
-
-# =====================================================
-# MAIN SIGNAL EVALUATION (10 INDICATORS + RSI VETO)
+# MAIN SIGNAL EVALUATION (7/10 EMA 9/21)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -924,10 +908,6 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         passed = put_votes
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} | ADX={adx:.1f}"
-
-    veto_reason = check_veto_filters(direction, rsi_curr)
-    if veto_reason:
-        return None, f"BLOCKED_BY_VETO | {veto_reason} | dir={direction} votes={passed}/{TOTAL_STRATEGIES}"
 
     spread = abs(ema9 - ema21) / max(abs(ema21), 1e-9)
     ratio_score = (passed / float(TOTAL_STRATEGIES)) * 22.0
@@ -1482,7 +1462,6 @@ def main():
 
     log(
         f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} | "
-        f"VETO_RSI(CALL<{VETO_RSI_CALL_MAX},PUT>{VETO_RSI_PUT_MIN}) | "
         f"EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} | POC{POC30_PERIOD} | "
         f"RSI{RSI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
         f"BB({BB_PERIOD},{BB_STD_DEV}) | STOCH({STOCH_K_PERIOD},{STOCH_SMOOTH_K},{STOCH_D_PERIOD}) | "
