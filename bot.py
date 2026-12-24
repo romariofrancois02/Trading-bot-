@@ -16,7 +16,7 @@ from datetime import datetime, timezone, timedelta
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR)"
+VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR+CLEAN)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -39,64 +39,79 @@ TOTAL_STRATEGIES = 10
 MIN_STRATEGIES_PASS = 8
 
 # =====================================================
+# ANTI-BLOKAJ PÈ EKZOTIK & FO MOUVMAN (OTC)
+# =====================================================
+
+MAJOR_CURRENCIES = {"EUR", "USD", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"}
+
+EXOTIC_CURRENCIES = {
+    "TRY", "ZAR", "MXN", "BRL", "RUB", "CNY", "CNH", "HKD", "SGD", "INR",
+    "THB", "PLN", "SEK", "NOK", "DKK", "CZK", "HUF", "ILS", "KRW", "PHP",
+    "IDR", "MYR", "VND", "ARS", "CLP", "COP", "PEN", "NGN", "KES", "GHS",
+    "EGP", "PKR", "BDT", "LBP", "UAH", "RON", "BGN", "SAR", "AED", "QAR",
+    "KWD", "BHD", "OMR", "MAD", "TND", "CRC", "DOP", "UYU", "XTZ", "XAU",
+    "XAG", "BTC", "ETH", "LTC", "XRP", "SOL", "DOGE",
+}
+
+MAX_CANDLE_RANGE_PCT = 0.0045       # Bloke spike ki > 0.45% sou M1
+MAX_WICK_TO_BODY_RATIO = 4.5        # Bloke wicks / rejte twò ekzaji
+MIN_ACTIVE_CANDLE_RATIO = 0.65      # Omwen 65% dènye bouji yo dwe gen mouvman reyèl
+MAX_GAP_TOLERANCE_SECONDS = 125     # Bloke twou / sote lè nan istorik la
+EXOTIC_BLOCK_COOLDOWN_SECONDS = 3600
+
+# =====================================================
 # INDICATOR PARAMETERS (M1)
 # =====================================================
 
-# 1. EMA 9/21
 EMA_FAST_PERIOD = 9
 EMA_SLOW_PERIOD = 21
 EMA_BOUNCE_TOLERANCE = 0.0018
 
-# 2. POC 30
 POC30_PERIOD = 30
 POC_BINS = 24
 POC_BOUNCE_TOLERANCE = 0.0018
 
-# 3. RSI 14
 RSI_PERIOD = 14
 RSI_CALL_MIN = 45.0
 RSI_CALL_MAX = 62.0
 RSI_PUT_MIN = 38.0
 RSI_PUT_MAX = 55.0
 
-# 4. ADX 14
 ADX_PERIOD = 14
 ADX_MIN = 22.0
 ADX_MAX = 42.0
 
-# 5. Bollinger Bands (20, 2)
 BB_PERIOD = 20
 BB_STD_DEV = 2.0
 BB_TOUCH_TOLERANCE = 0.0018
 
-# 6. Stochastic (5, 3, 3)
 STOCH_K_PERIOD = 5
 STOCH_SMOOTH_K = 3
 STOCH_D_PERIOD = 3
 STOCH_OVERSOLD = 30.0
 STOCH_OVERBOUGHT = 70.0
 
-# 7. Supertrend (7, 2)
 SUPERTREND_PERIOD = 7
 SUPERTREND_MULTIPLIER = 2.0
 
-# 8. MACD Rapid (6, 13, 5)
 MACD_FAST = 6
 MACD_SLOW = 13
 MACD_SIGNAL = 5
 
-# 9. Ichimoku Cloud (9, 26, 52)
 ICHI_TENKAN = 9
 ICHI_KIJUN = 26
 ICHI_SENKOU_B = 52
 ICHI_SHIFT = 26
 
-# 10. Parabolic SAR (Step: 0.02, Max: 0.2)
 PSAR_STEP = 0.02
 PSAR_MAX = 0.2
 
-# Skip dead/broken 503 OTC symbols
-SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
+# Skip dead/broken/exotic OTC symbols
+SKIP_SYMBOLS = {
+    "LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc",
+    "USDTRY_otc", "EURTRY_otc", "USDZAR_otc", "USDMXN_otc",
+    "USDBRL_otc", "USDRUB_otc", "USDCNH_otc", "USDINR_otc",
+}
 
 # =====================================================
 # PRE-ALERT / CONFIRMATION
@@ -143,6 +158,7 @@ _state_lock = threading.Lock()
 sent_candles = {}
 pair_cooldown = {}
 symbol_503_until = {}
+symbol_blocked_until = {}
 
 last_scan_time = time.time()
 
@@ -152,7 +168,6 @@ last_scan_time = time.time()
 # =====================================================
 
 class StreamRateLimitError(Exception):
-
     def __init__(self, message, retry_after=30):
         super().__init__(message)
         self.retry_after = retry_after
@@ -180,7 +195,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of10/4.0",
+            "User-Agent": "RomarioPro-EMA921-7of10/4.1-CLEAN",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -197,6 +212,15 @@ def format_price(value):
     return f"{float(value):.8f}".rstrip("0").rstrip(".")
 
 
+def extract_core_pair(symbol):
+    raw = str(symbol).strip().upper()
+    for suffix in ("_OTC", "-OTC", "/OTC", "OTC"):
+        if raw.endswith(suffix):
+            raw = raw[:-len(suffix)]
+            break
+    return raw.replace("/", "").replace("-", "").replace("_", "")
+
+
 def format_display_pair(symbol):
     raw = str(symbol).strip()
     suffix = ""
@@ -211,6 +235,41 @@ def format_display_pair(symbol):
         return f"{clean[:3].upper()}/{clean[3:].upper()}{suffix}"
 
     return raw
+
+
+def is_exotic_or_noisy_symbol(symbol):
+    raw = str(symbol).strip()
+    if not raw or raw.startswith("#"):
+        return True
+
+    upper = raw.upper()
+    if upper in {s.upper() for s in SKIP_SYMBOLS}:
+        return True
+
+    core = extract_core_pair(raw)
+    if len(core) != 6 or not core.isalpha():
+        return True
+
+    base, quote = core[:3], core[3:]
+    if base in EXOTIC_CURRENCIES or quote in EXOTIC_CURRENCIES:
+        return True
+    if base not in MAJOR_CURRENCIES or quote not in MAJOR_CURRENCIES:
+        return True
+    if base == quote:
+        return True
+
+    return False
+
+
+def block_noisy_symbol(symbol, reason, duration=EXOTIC_BLOCK_COOLDOWN_SECONDS):
+    s = str(symbol).strip()
+    if not s:
+        return
+    with _state_lock:
+        already = symbol_blocked_until.get(s, 0.0) > time.time()
+        symbol_blocked_until[s] = max(symbol_blocked_until.get(s, 0.0), time.time() + duration)
+    if not already:
+        log(f"ANTI-BLOCK: {s} bloké ({reason}) pou {int(duration // 60)} min")
 
 
 def is_symbol_503_blocked(symbol):
@@ -232,7 +291,60 @@ def register_symbol_503(symbol):
 
 def is_clean_pair(symbol):
     s = str(symbol).strip()
-    return bool(s) and not is_symbol_503_blocked(s)
+    if not s or is_symbol_503_blocked(s):
+        return False
+    if is_exotic_or_noisy_symbol(s):
+        return False
+    with _state_lock:
+        if time.time() < symbol_blocked_until.get(s, 0.0):
+            return False
+    return True
+
+
+def is_candle_series_clean(candles, symbol=None):
+    if not candles or len(candles) < MIN_CANDLES:
+        return False, "not_enough_candles"
+
+    recent = candles[-40:]
+    active_count = 0
+    prev_time = None
+
+    for c in recent:
+        t = c["time"]
+        o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
+
+        if min(o, h, l, cl) <= 0 or h < l:
+            return False, "invalid_ohlc"
+
+        if prev_time is not None and (t - prev_time) > MAX_GAP_TOLERANCE_SECONDS:
+            return False, f"time_gap_{t - prev_time}s"
+        prev_time = t
+
+        mid = (h + l) / 2.0
+        if mid <= 0:
+            return False, "invalid_mid"
+
+        rng_pct = (h - l) / mid
+        if rng_pct > MAX_CANDLE_RANGE_PCT:
+            return False, f"spike_range_{rng_pct:.4f}"
+
+        body = abs(cl - o)
+        upper_wick = h - max(o, cl)
+        lower_wick = min(o, cl) - l
+        max_wick = max(upper_wick, lower_wick)
+
+        if body > 0:
+            if (max_wick / body) > MAX_WICK_TO_BODY_RATIO and rng_pct > (MAX_CANDLE_RANGE_PCT * 0.55):
+                return False, "extreme_wick_spike"
+            active_count += 1
+        elif rng_pct > 0:
+            active_count += 1
+
+    active_ratio = active_count / len(recent)
+    if active_ratio < MIN_ACTIVE_CANDLE_RATIO:
+        return False, f"dead_candles_{active_ratio:.2f}"
+
+    return True, "clean"
 
 
 def compute_entry_timestamp(bar_time):
@@ -612,10 +724,6 @@ def calculate_stochastic_5_3_3(candles):
     return k_smooth[-2], k_smooth[-1], d_line[-2], d_line[-1]
 
 
-# =====================================================
-# 7. SUPERTREND (Period: 7, Multiplier: 2)
-# =====================================================
-
 def calculate_supertrend(candles, period=7, multiplier=2.0):
     if len(candles) < period + 2:
         return None, None
@@ -674,10 +782,6 @@ def calculate_supertrend(candles, period=7, multiplier=2.0):
     return None, final_lower[last_idx] if trend[last_idx] == 1 else final_upper[last_idx]
 
 
-# =====================================================
-# 8. MACD RAPID (Fast: 6, Slow: 13, Signal: 5)
-# =====================================================
-
 def calculate_macd_rapid(candles, fast=6, slow=13, signal=5):
     if len(candles) < slow + signal + 2:
         return None, 0.0
@@ -716,10 +820,6 @@ def calculate_macd_rapid(candles, fast=6, slow=13, signal=5):
     return None, curr_hist
 
 
-# =====================================================
-# 9. ICHIMOKU CLOUD (9, 26, 52)
-# =====================================================
-
 def _midpoint(slice_candles):
     hi = max(c["high"] for c in slice_candles)
     lo = min(c["low"] for c in slice_candles)
@@ -730,11 +830,9 @@ def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26)
     if len(candles) < senkou_b_p + shift:
         return None, None, None
 
-    # Current Tenkan & Kijun
     tenkan = _midpoint(candles[-tenkan_p:])
     kijun = _midpoint(candles[-kijun_p:])
 
-    # Cloud (Kumo) shifted forward 26 bars -> evaluated at bar index -1 - shift
     kumo_idx = len(candles) - 1 - shift
     tenkan_past = _midpoint(candles[kumo_idx - tenkan_p + 1:kumo_idx + 1])
     kijun_past = _midpoint(candles[kumo_idx - kijun_p + 1:kumo_idx + 1])
@@ -745,7 +843,6 @@ def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26)
     cloud_bottom = min(senkou_a, senkou_b)
     close = candles[-1]["close"]
 
-    # Inside the cloud -> box/choppy, no trade vote
     if cloud_bottom <= close <= cloud_top:
         return None, tenkan, kijun
 
@@ -756,10 +853,6 @@ def calculate_ichimoku(candles, tenkan_p=9, kijun_p=26, senkou_b_p=52, shift=26)
 
     return None, tenkan, kijun
 
-
-# =====================================================
-# 10. PARABOLIC SAR (Step: 0.02, Max: 0.2)
-# =====================================================
 
 def calculate_psar(candles, step=0.02, max_af=0.2):
     if len(candles) < 5:
@@ -814,6 +907,13 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
+
+    if symbol and not is_clean_pair(symbol):
+        return None, "blocked_pair"
+
+    clean_ok, clean_reason = is_candle_series_clean(candles, symbol=symbol)
+    if not clean_ok:
+        return None, f"noisy_series_{clean_reason}"
 
     if symbol and next_candle_time is not None:
         allowed, reason = can_send_signal(symbol, next_candle_time, commit=False)
@@ -967,6 +1067,10 @@ def score_setup_quality(candles):
     if len(candles) < MIN_CANDLES:
         return 0.0
 
+    clean_ok, _ = is_candle_series_clean(candles)
+    if not clean_ok:
+        return 0.0
+
     signal, _ = evaluate_candles_pullback(candles)
     if signal:
         return 100.0
@@ -998,7 +1102,12 @@ def get_eligible_symbols():
 
     for item in data.get("symbols", []):
         symbol = (item.get("symbol") or "").strip()
-        if not symbol or symbol in seen or not is_clean_pair(symbol):
+        if not symbol or symbol in seen:
+            continue
+        if is_exotic_or_noisy_symbol(symbol):
+            block_noisy_symbol(symbol, "exotic_pair")
+            continue
+        if not is_clean_pair(symbol):
             continue
         if item.get("open") is False:
             continue
@@ -1019,7 +1128,7 @@ def get_eligible_symbols():
 
 
 def get_live_payout(symbol):
-    if is_symbol_503_blocked(symbol):
+    if not is_clean_pair(symbol):
         return None
     try:
         data = api_get("/v1/symbols", params={"venue": VENUE})
@@ -1039,7 +1148,7 @@ def get_live_payout(symbol):
 # =====================================================
 
 def get_candles(symbol):
-    if is_symbol_503_blocked(symbol):
+    if not is_clean_pair(symbol):
         return []
 
     data = api_get(
@@ -1067,7 +1176,16 @@ def get_candles(symbol):
             continue
 
     parsed.sort(key=lambda x: x["time"])
-    return parsed[-CANDLE_LIMIT:] if len(parsed) >= MIN_CANDLES else []
+    trimmed = parsed[-CANDLE_LIMIT:] if len(parsed) >= MIN_CANDLES else []
+    if not trimmed:
+        return []
+
+    clean_ok, reason = is_candle_series_clean(trimmed, symbol=symbol)
+    if not clean_ok:
+        block_noisy_symbol(symbol, reason)
+        return []
+
+    return trimmed
 
 
 # =====================================================
@@ -1079,7 +1197,7 @@ def download_all_histories(eligible):
     ranked = []
     clean_eligible = [item for item in eligible if is_clean_pair(item["symbol"])]
 
-    log(f"Scanning {len(clean_eligible)} OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
+    log(f"Scanning {len(clean_eligible)} clean major OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
 
     def fetch(item):
         candles = get_candles(item["symbol"])
@@ -1188,6 +1306,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     def emit_final_signal(sym, bar_time, quote, sec_left, signal_data):
         nonlocal signals_sent, active_trade, locked_order
 
+        if not is_clean_pair(sym):
+            log(f"{sym}: SIGNAL BLOCKED — anti-block active")
+            return False
+
         live_payout = get_live_payout(sym)
         if live_payout is None or live_payout < MIN_PAYOUT:
             log(f"{sym}: SIGNAL BLOCKED — live payout={live_payout}% < {MIN_PAYOUT:.0f}%")
@@ -1283,6 +1405,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 continue
 
             symbol = data.get("symbol")
+            if not is_clean_pair(symbol):
+                continue
             if connected_symbols and symbol not in connected_symbols:
                 continue
 
@@ -1337,6 +1461,12 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 closed_bar = dict(current)
                 histories.setdefault(symbol, []).append(closed_bar)
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
+
+                clean_ok, reason = is_candle_series_clean(histories[symbol], symbol=symbol)
+                if not clean_ok:
+                    block_noisy_symbol(symbol, reason)
+                    current_bars.pop(symbol, None)
+                    continue
 
                 if (
                     locked_order
@@ -1483,7 +1613,7 @@ def main():
         sys.exit(0)
 
     if not eligible:
-        log(f"No open OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
+        log(f"No open clean OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
         sys.exit(0)
 
     histories, ranked = download_all_histories(eligible)
