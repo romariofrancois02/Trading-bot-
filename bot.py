@@ -16,7 +16,7 @@ from datetime import datetime, timezone, timedelta
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 5/10 (MACD-HIST-GUARD+VETO)"
+VERSION = "ROMARIO PRO EMA9-21 5/10 (STOCH-ICHI-GUARD+VETO)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -30,7 +30,7 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 85
@@ -99,10 +99,10 @@ SKIP_SYMBOLS = {
 # =====================================================
 
 PRE_ALERT_MAX = 20.0
-PRE_ALERT_MIN = 6.0
+PRE_ALERT_MIN = 10.0
 
 CONFIRM_WINDOW_MAX = 3.0
-CONFIRM_WINDOW_MIN = 0.0
+CONFIRM_WINDOW_MIN = 2.0
 MIN_CONFIRM_HITS = 2
 
 # =====================================================
@@ -175,7 +175,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-5of10/4.2",
+            "User-Agent": "RomarioPro-EMA921-5of10/4.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -820,6 +820,12 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         return None, f"VETO_MACD_NEGATIVE_HIST (H={macd_hist:.6f})"
     if direction == "PUT" and macd_hist > 0:
         return None, f"VETO_MACD_POSITIVE_HIST (H={macd_hist:.6f})"
+
+    # Gad STOCH desandan & ICHIMOKU plat pou CALL
+    if direction == "CALL" and curr_k < (curr_d - 5.0):
+        return None, f"VETO_STOCH_FALLING_FOR_CALL (K={curr_k:.1f} D={curr_d:.1f})"
+    if direction == "CALL" and abs(tenkan - kijun) <= 1e-12:
+        return None, "VETO_ICHI_FLAT_FOR_CALL"
 
     # 2. VETO RSI & STOCHASTIC
     if direction == "CALL" and (rsi_curr > 62.0 or curr_k > 75.0):
