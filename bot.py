@@ -11,12 +11,12 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — 10 INDICATORS (7/10)
-# EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
+# EMA9/21 + POC30 + CCI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR+MACD-HIST)"
+VERSION = "ROMARIO PRO EMA9-21 7/10 (CCI+ICHI+PSAR+MACD-HIST)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -36,7 +36,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 8
+MIN_STRATEGIES_PASS = 7
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -52,12 +52,8 @@ POC30_PERIOD = 30
 POC_BINS = 24
 POC_BOUNCE_TOLERANCE = 0.0018
 
-# 3. RSI 14
-RSI_PERIOD = 14
-RSI_CALL_MIN = 45.0
-RSI_CALL_MAX = 62.0
-RSI_PUT_MIN = 38.0
-RSI_PUT_MAX = 55.0
+# 3. CCI 14 (replaces RSI 14)
+CCI_PERIOD = 14
 
 # 4. ADX 14
 ADX_PERIOD = 14
@@ -181,7 +177,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of10/4.1",
+            "User-Agent": "RomarioPro-EMA921-7of10/4.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -367,7 +363,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (7/10 ICHI + PSAR + MACD Hist).\n"
+        f"⏳ Siyal final ap tann konfimasyon (7/10 CCI + ICHI + PSAR + MACD Hist).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -395,7 +391,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"⚡ EMA9:   {format_price(signal_data['ema9'])}\n"
         f"📈 EMA21:  {format_price(signal_data['ema21'])}\n"
         f"📊 POC30:  {format_price(signal_data['poc30'])}\n"
-        f"📉 RSI14:  {signal_data['rsi14']:.2f} (prev {signal_data['rsi_prev']:.2f})\n"
+        f"📉 CCI14:  {signal_data['cci14']:.2f} (prev {signal_data['cci_prev']:.2f})\n"
         f"💪 ADX14:  {signal_data['adx14']:.2f}\n"
         f"🎈 BB(20,2): {format_price(signal_data['bb_lower'])} / {format_price(signal_data['bb_upper'])}\n"
         f"🌀 STOCH:  K={signal_data['stoch_k']:.1f} D={signal_data['stoch_d']:.1f}\n"
@@ -444,34 +440,21 @@ def calculate_ema_series(values, period):
     return out
 
 
-def calculate_rsi_series(candles, period=14):
+def calculate_cci(candles, period=14):
     if len(candles) < period + 1:
-        return []
+        return None, None
 
-    closes = [c["close"] for c in candles]
-    gains = []
-    losses = []
+    def cci_at(slice_candles):
+        tp_list = [(c["high"] + c["low"] + c["close"]) / 3.0 for c in slice_candles]
+        mean_tp = sum(tp_list) / period
+        mean_dev = sum(abs(tp - mean_tp) for tp in tp_list) / period
+        if mean_dev == 0:
+            return 0.0
+        return (tp_list[-1] - mean_tp) / (0.015 * mean_dev)
 
-    for i in range(1, len(closes)):
-        change = closes[i] - closes[i - 1]
-        gains.append(max(change, 0.0))
-        losses.append(max(-change, 0.0))
-
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-
-    def to_rsi(g, l):
-        if l == 0:
-            return 100.0 if g > 0 else 50.0
-        return 100.0 - (100.0 / (1.0 + (g / l)))
-
-    out = [to_rsi(avg_gain, avg_loss)]
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-        out.append(to_rsi(avg_gain, avg_loss))
-
-    return out
+    curr_cci = cci_at(candles[-period:])
+    prev_cci = cci_at(candles[-period - 1:-1])
+    return prev_cci, curr_cci
 
 
 def calculate_adx(candles, period=14):
@@ -705,11 +688,9 @@ def calculate_macd_rapid(candles, fast=6, slow=13, signal=5):
     prev_hist = prev_macd - prev_sig
     curr_hist = curr_macd - curr_sig
 
-    # Ba vèt k ap grandi vs retresi (CALL / BUY)
     green_expanding = (curr_hist > 0) and (curr_hist > prev_hist)
     green_shrinking = (prev_hist > 0) and (curr_hist > 0) and (curr_hist < prev_hist)
 
-    # Ba wouj k ap vin pi long/pi fonse vs pi kout/pi klè (PUT / SELL)
     red_expanding = (curr_hist < 0) and (curr_hist < prev_hist)
     red_shrinking = (prev_hist < 0) and (curr_hist < 0) and (curr_hist > prev_hist)
 
@@ -836,7 +817,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     closes = [c["close"] for c in candles]
     ema9_series = calculate_ema_series(closes, EMA_FAST_PERIOD)
     ema21_series = calculate_ema_series(closes, EMA_SLOW_PERIOD)
-    rsi_series = calculate_rsi_series(candles, RSI_PERIOD)
+    cci_prev, cci_curr = calculate_cci(candles, CCI_PERIOD)
     adx = calculate_adx(candles, ADX_PERIOD)
     poc30 = calculate_poc(candles[:-1], POC30_PERIOD)
     bb = calculate_bollinger_bands(candles, BB_PERIOD, BB_STD_DEV)
@@ -849,7 +830,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     if (
         not ema9_series
         or not ema21_series
-        or len(rsi_series) < 2
+        or cci_prev is None
+        or cci_curr is None
         or adx is None
         or poc30 is None
         or bb is None
@@ -862,8 +844,6 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
 
     ema9 = ema9_series[-1]
     ema21 = ema21_series[-1]
-    rsi_prev = rsi_series[-2]
-    rsi_curr = rsi_series[-1]
     bb_lower, bb_mid, bb_upper = bb
     prev_k, curr_k, prev_d, curr_d = stoch
 
@@ -884,8 +864,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     poc_call = (last["close"] > poc30) and (last["low"] <= poc30 * (1.0 + POC_BOUNCE_TOLERANCE)) and is_green
     poc_put = (last["close"] < poc30) and (last["high"] >= poc30 * (1.0 - POC_BOUNCE_TOLERANCE)) and is_red
 
-    rsi_call = (RSI_CALL_MIN <= rsi_curr <= RSI_CALL_MAX) and (rsi_curr > rsi_prev)
-    rsi_put = (RSI_PUT_MIN <= rsi_curr <= RSI_PUT_MAX) and (rsi_curr < rsi_prev)
+    cci_call = (cci_curr > 0.0) and (cci_curr > cci_prev)
+    cci_put = (cci_curr < 0.0) and (cci_curr < cci_prev)
 
     adx_valid = ADX_MIN <= adx <= ADX_MAX
     adx_call = adx_valid and (ema9 > ema21)
@@ -900,7 +880,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     votes = {
         "EMA9_21": vote_rule(ema_call, ema_put),
         "POC30": vote_rule(poc_call, poc_put),
-        "RSI14": vote_rule(rsi_call, rsi_put),
+        "CCI14": vote_rule(cci_call, cci_put),
         "ADX14": vote_rule(adx_call, adx_put),
         "BB20": vote_rule(bb_call, bb_put),
         "STOCH": vote_rule(stoch_call, stoch_put),
@@ -952,8 +932,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "ema9": ema9,
         "ema21": ema21,
         "poc30": poc30,
-        "rsi14": rsi_curr,
-        "rsi_prev": rsi_prev,
+        "cci14": cci_curr,
+        "cci_prev": cci_prev,
         "adx14": adx,
         "bb_lower": bb_lower,
         "bb_upper": bb_upper,
@@ -971,7 +951,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "psar_val": psar_val,
     }, (
         f"VALID_{direction} | win={prob_int}% ({grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
-        f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} "
+        f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} CCI={cci_curr:.1f} "
         f"ADX={adx:.2f} ST={st_vote} MACD={macd_vote or '-'}({macd_hist_state}) "
         f"ICHI={ichi_vote or '-'} PSAR={psar_vote or '-'}"
     )
@@ -992,13 +972,13 @@ def score_setup_quality(candles):
     closes = [c["close"] for c in candles]
     ema9_s = calculate_ema_series(closes, EMA_FAST_PERIOD)
     ema21_s = calculate_ema_series(closes, EMA_SLOW_PERIOD)
-    rsi_s = calculate_rsi_series(candles, RSI_PERIOD)
+    cci_prev, cci_curr = calculate_cci(candles, CCI_PERIOD)
     adx = calculate_adx(candles, ADX_PERIOD)
 
     score = 0.0
     if ema9_s and ema21_s and abs(ema9_s[-1] - ema21_s[-1]) > 0:
         score += 25.0
-    if rsi_s and (RSI_PUT_MIN <= rsi_s[-1] <= RSI_CALL_MAX):
+    if cci_curr is not None and cci_prev is not None and abs(cci_curr) >= 50.0:
         score += 25.0
     if adx is not None and (ADX_MIN <= adx <= ADX_MAX):
         score += 30.0
@@ -1481,7 +1461,7 @@ def main():
     log(
         f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} | "
         f"EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} | POC{POC30_PERIOD} | "
-        f"RSI{RSI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
+        f"CCI{CCI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
         f"BB({BB_PERIOD},{BB_STD_DEV}) | STOCH({STOCH_K_PERIOD},{STOCH_SMOOTH_K},{STOCH_D_PERIOD}) | "
         f"ST({SUPERTREND_PERIOD},{SUPERTREND_MULTIPLIER}) | MACD({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL}) | "
         f"ICHI({ICHI_TENKAN},{ICHI_KIJUN},{ICHI_SENKOU_B}) | PSAR({PSAR_STEP},{PSAR_MAX}) | "
