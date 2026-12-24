@@ -16,7 +16,7 @@ from datetime import datetime, timezone, timedelta
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 5/10 (NO-BB-OPPOSE+VETO)"
+VERSION = "ROMARIO PRO EMA9-21 5/10 (MACD-HIST-GUARD+VETO)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -175,7 +175,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-5of10/4.1",
+            "User-Agent": "RomarioPro-EMA921-5of10/4.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -814,6 +814,12 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
             f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} "
             f"| non_bb_put={non_bb_put_votes} non_bb_call={non_bb_call_votes} | ADX={adx:.1f}"
         )
+
+    # Gad MACD histogram (koupe koreksyon kont direksyon siyal la)
+    if direction == "CALL" and macd_hist < 0:
+        return None, f"VETO_MACD_NEGATIVE_HIST (H={macd_hist:.6f})"
+    if direction == "PUT" and macd_hist > 0:
+        return None, f"VETO_MACD_POSITIVE_HIST (H={macd_hist:.6f})"
 
     # 2. VETO RSI & STOCHASTIC
     if direction == "CALL" and (rsi_curr > 62.0 or curr_k > 75.0):
