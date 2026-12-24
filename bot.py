@@ -10,13 +10,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (5/10, NO BB20 OPPOSE)
-# EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
+# ROMARIO PRO — 9 VOTES + ADX FILTER (STRICT 5/0 + VETO)
+# EMA9/21 + POC30 + RSI14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
+# ADX14 filter only: 24.0 <= ADX <= 40.0
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 5/10 (STOCH-ICHI-GUARD+VETO)"
+VERSION = "ROMARIO PRO EMA9-21 5/0 (ADX-FILTER+VETO)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -30,12 +31,12 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 90
+RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
-TOTAL_STRATEGIES = 10
+TOTAL_STRATEGIES = 9
 MIN_STRATEGIES_PASS = 5
 MIN_VOTES = 5
 
@@ -58,8 +59,8 @@ RSI_PUT_MIN = 38.0
 RSI_PUT_MAX = 55.0
 
 ADX_PERIOD = 14
-ADX_MIN = 22.0
-ADX_MAX = 42.0
+ADX_MIN = 24.0
+ADX_MAX = 40.0
 
 BB_PERIOD = 20
 BB_STD_DEV = 2.0
@@ -102,7 +103,7 @@ PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 10.0
 
 CONFIRM_WINDOW_MAX = 3.0
-CONFIRM_WINDOW_MIN = 0.0
+CONFIRM_WINDOW_MIN = 2.0
 MIN_CONFIRM_HITS = 2
 
 # =====================================================
@@ -175,7 +176,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-5of10/4.3",
+            "User-Agent": "RomarioPro-EMA921-5of0/4.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -351,7 +352,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon ({MIN_VOTES}/10 ICHI + PSAR + VETO).\n"
+        f"⏳ Siyal final ap tann konfimasyon ({MIN_VOTES}/0 ICHI + PSAR + VETO).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -700,7 +701,7 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (5/10 EMA 9/21 + NO-BB-OPPOSE + VETO)
+# MAIN SIGNAL EVALUATION (STRICT 5/0 + ADX FILTER + VETO)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -753,8 +754,8 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     if rsi_jump > 6.5:
         return None, f"VETO_CANDLE_SPIKE_TOO_FAST (jump={rsi_jump:.1f})"
 
-    # 3. VETO ADX FATIGE
-    if adx < 24.0 or adx > 40.0:
+    # 3. VETO ADX FATIGE (filtè sèlman — pa antre nan konte vòt)
+    if adx < ADX_MIN or adx > ADX_MAX:
         return None, "VETO_ADX_EXHAUSTED"
 
     def vote_rule(call_ok, put_ok):
@@ -773,10 +774,6 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     rsi_call = (RSI_CALL_MIN <= rsi_curr <= RSI_CALL_MAX) and (rsi_curr > rsi_prev)
     rsi_put = (RSI_PUT_MIN <= rsi_curr <= RSI_PUT_MAX) and (rsi_curr < rsi_prev)
 
-    adx_valid = ADX_MIN <= adx <= ADX_MAX
-    adx_call = adx_valid and (ema9 > ema21)
-    adx_put = adx_valid and (ema9 < ema21)
-
     bb_call = (last["low"] <= bb_lower * (1.0 + BB_TOUCH_TOLERANCE)) and is_green
     bb_put = (last["high"] >= bb_upper * (1.0 - BB_TOUCH_TOLERANCE)) and is_red
 
@@ -787,7 +784,6 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "EMA9_21": vote_rule(ema_call, ema_put),
         "POC30": vote_rule(poc_call, poc_put),
         "RSI14": vote_rule(rsi_call, rsi_put),
-        "ADX14": vote_rule(adx_call, adx_put),
         "BB20": vote_rule(bb_call, bb_put),
         "STOCH": vote_rule(stoch_call, stoch_put),
         "ST7_2": st_vote,
@@ -799,20 +795,15 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
 
-    # Pa kite BB20 konte kòm vòt kontrè
-    non_bb_put_votes = sum(v == "PUT" for k, v in votes.items() if k != "BB20")
-    non_bb_call_votes = sum(v == "CALL" for k, v in votes.items() if k != "BB20")
-
-    if call_votes >= MIN_VOTES and non_bb_put_votes == 0:
+    if call_votes >= MIN_VOTES and put_votes == 0:
         direction = "CALL"
         passed = call_votes
-    elif put_votes >= MIN_VOTES and non_bb_call_votes == 0:
+    elif put_votes >= MIN_VOTES and call_votes == 0:
         direction = "PUT"
         passed = put_votes
     else:
         return None, (
-            f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} "
-            f"| non_bb_put={non_bb_put_votes} non_bb_call={non_bb_call_votes} | ADX={adx:.1f}"
+            f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} | ADX={adx:.1f}"
         )
 
     # Gad MACD histogram (koupe koreksyon kont direksyon siyal la)
@@ -1307,7 +1298,7 @@ def fetch_eligible_with_retry(deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_VOTES}/{TOTAL_STRATEGIES} | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_VOTES}/0 | min payout {MIN_PAYOUT:.0f}%")
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
