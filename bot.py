@@ -10,13 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (7/10)
+# ROMARIO PRO — 10 INDICATORS (5/10, NO BB20 OPPOSE)
 # EMA9/21 + POC30 + RSI14 + ADX14 + BB + STOCH + ST + MACD + ICHIMOKU + PSAR
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 7/10 (ICHI+PSAR+VETO)"
+VERSION = "ROMARIO PRO EMA9-21 5/10 (NO-BB-OPPOSE+VETO)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -36,7 +36,8 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 6
+MIN_STRATEGIES_PASS = 5
+MIN_VOTES = 5
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -174,7 +175,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of10/4.0",
+            "User-Agent": "RomarioPro-EMA921-5of10/4.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -350,7 +351,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (7/10 ICHI + PSAR + VETO).\n"
+        f"⏳ Siyal final ap tann konfimasyon ({MIN_VOTES}/10 ICHI + PSAR + VETO).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -699,7 +700,7 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (7/10 EMA 9/21 + VETO)
+# MAIN SIGNAL EVALUATION (5/10 EMA 9/21 + NO-BB-OPPOSE + VETO)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -747,9 +748,9 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     is_red = last["close"] < last["open"]
 
     # --- GADYEN ANTI-SPIKE & VETO OBLIGATWA ---
-    # 1. ANTI-CHASE / ANTI-SPIKE RSI
+    # 1. ANTI-CHASE / ANTI-SPIKE RSI (6.5)
     rsi_jump = abs(rsi_curr - rsi_prev)
-    if rsi_jump > 4.5:
+    if rsi_jump > 6.5:
         return None, f"VETO_CANDLE_SPIKE_TOO_FAST (jump={rsi_jump:.1f})"
 
     # 3. VETO ADX FATIGE
@@ -798,576 +799,24 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
 
-    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
+    # Pa kite BB20 konte kòm vòt kontrè
+    non_bb_put_votes = sum(v == "PUT" for k, v in votes.items() if k != "BB20")
+    non_bb_call_votes = sum(v == "CALL" for k, v in votes.items() if k != "BB20")
+
+    if call_votes >= MIN_VOTES and non_bb_put_votes == 0:
         direction = "CALL"
         passed = call_votes
-        opposed_votes = put_votes
-    elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
+    elif put_votes >= MIN_VOTES and non_bb_call_votes == 0:
         direction = "PUT"
         passed = put_votes
-        opposed_votes = call_votes
     else:
-        return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} | ADX={adx:.1f}"
+        return None, (
+            f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} "
+            f"| non_bb_put={non_bb_put_votes} non_bb_call={non_bb_call_votes} | ADX={adx:.1f}"
+        )
 
     # 2. VETO RSI & STOCHASTIC
     if direction == "CALL" and (rsi_curr > 62.0 or curr_k > 75.0):
         return None, "VETO_OVERBOUGHT"
     if direction == "PUT" and (rsi_curr < 38.0 or curr_k < 25.0):
-        return None, "VETO_OVERSOLD"
-
-    # 4. VETO KONTRADIKSYON
-    if opposed_votes >= 1:
-        return None, "VETO_OPPOSED_INDICATOR"
-
-    # 5. VETO MIRAY BOLLINGER BAND
-    bb_width = bb_upper - bb_lower
-    if bb_width > 0:
-        if direction == "CALL" and (bb_upper - price) < (bb_width * 0.15):
-            return None, "VETO_UPPER_BB_WALL"
-        if direction == "PUT" and (price - bb_lower) < (bb_width * 0.15):
-            return None, "VETO_LOWER_BB_WALL"
-
-    spread = abs(ema9 - ema21) / max(abs(ema21), 1e-9)
-    ratio_score = (passed / float(TOTAL_STRATEGIES)) * 22.0
-    adx_center_score = max(0.0, 1.0 - (abs(adx - 32.0) / 14.0)) * 10.0
-    spread_score = min(10.0, (spread / 0.003) * 10.0)
-    confirm_bonus = 5.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
-    prob_int = int(max(60, min(95, round(50.0 + ratio_score + adx_center_score + spread_score + confirm_bonus))))
-
-    if prob_int >= 85:
-        grade = "GOOD SIGNAL (A+)"
-    elif prob_int >= 78:
-        grade = "GOOD SIGNAL (A)"
-    else:
-        grade = "MODERATE (B)"
-
-    return {
-        "direction": direction,
-        "win_prob": prob_int,
-        "signal_grade": grade,
-        "passed_rules": passed,
-        "total_rules": TOTAL_STRATEGIES,
-        "votes": votes,
-        "ref_quote": last["close"],
-        "candle_time": last["time"],
-        "ema9": ema9,
-        "ema21": ema21,
-        "poc30": poc30,
-        "rsi14": rsi_curr,
-        "rsi_prev": rsi_prev,
-        "adx14": adx,
-        "bb_lower": bb_lower,
-        "bb_upper": bb_upper,
-        "stoch_k": curr_k,
-        "stoch_d": curr_d,
-        "supertrend_vote": st_vote,
-        "supertrend_val": st_val,
-        "macd_vote": macd_vote,
-        "macd_hist": macd_hist,
-        "ichi_vote": ichi_vote,
-        "tenkan": tenkan,
-        "kijun": kijun,
-        "psar_vote": psar_vote,
-        "psar_val": psar_val,
-    }, (
-        f"VALID_{direction} | win={prob_int}% ({grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
-        f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} "
-        f"ADX={adx:.2f} ST={st_vote} MACD={macd_vote or '-'} "
-        f"ICHI={ichi_vote or '-'} PSAR={psar_vote or '-'}"
-    )
-
-
-# =====================================================
-# SETUP QUALITY
-# =====================================================
-
-def score_setup_quality(candles):
-    if len(candles) < MIN_CANDLES:
-        return 0.0
-
-    signal, _ = evaluate_candles_pullback(candles)
-    if signal:
-        return 100.0
-
-    closes = [c["close"] for c in candles]
-    ema9_s = calculate_ema_series(closes, EMA_FAST_PERIOD)
-    ema21_s = calculate_ema_series(closes, EMA_SLOW_PERIOD)
-    rsi_s = calculate_rsi_series(candles, RSI_PERIOD)
-    adx = calculate_adx(candles, ADX_PERIOD)
-
-    score = 0.0
-    if ema9_s and ema21_s and abs(ema9_s[-1] - ema21_s[-1]) > 0:
-        score += 25.0
-    if rsi_s and (RSI_PUT_MIN <= rsi_s[-1] <= RSI_CALL_MAX):
-        score += 25.0
-    if adx is not None and (ADX_MIN <= adx <= ADX_MAX):
-        score += 30.0
-    return round(score, 2)
-
-
-# =====================================================
-# OTCHARTS SYMBOLS & LIVE PAYOUT
-# =====================================================
-
-def get_eligible_symbols():
-    data = api_get("/v1/symbols", params={"venue": VENUE})
-    eligible, seen = [], set()
-
-    for item in data.get("symbols", []):
-        symbol = (item.get("symbol") or "").strip()
-        if not symbol or symbol in seen or not is_clean_pair(symbol):
-            continue
-        if item.get("open") is False:
-            continue
-        try:
-            payout = normalize_payout(item.get("payout", 0.0))
-        except (TypeError, ValueError):
-            continue
-        if payout < MIN_PAYOUT:
-            continue
-
-        seen.add(symbol)
-        eligible.append({"symbol": symbol, "payout": payout})
-
-    eligible.sort(key=lambda x: (-x["payout"], x["symbol"]))
-    return eligible
-
-
-def get_live_payout(symbol):
-    if is_symbol_503_blocked(symbol):
-        return None
-    try:
-        data = api_get("/v1/symbols", params={"venue": VENUE})
-        for item in data.get("symbols", []):
-            if (item.get("symbol") or "").strip() == symbol:
-                if item.get("open") is False:
-                    return 0.0
-                return normalize_payout(item.get("payout", 0.0))
-    except Exception as exc:
-        log(f"{symbol}: live payout check failed: {exc}")
-    return None
-
-
-# =====================================================
-# GET CANDLES
-# =====================================================
-
-def get_candles(symbol):
-    if is_symbol_503_blocked(symbol):
-        return []
-
-    data = api_get(
-        "/v1/candles",
-        params={"venue": VENUE, "symbol": symbol, "tf": TIMEFRAME, "limit": CANDLE_LIMIT}
-    )
-
-    parsed = []
-    for c in data.get("candles", []):
-        try:
-            parsed.append({
-                "time": normalize_ts(c["time"]),
-                "open": float(c["open"]),
-                "high": float(c["high"]),
-                "low": float(c["low"]),
-                "close": float(c["close"]),
-                "volume": float(c.get("volume", 1.0) or 1.0),
-            })
-        except (KeyError, TypeError, ValueError):
-            continue
-
-    parsed.sort(key=lambda x: x["time"])
-    return parsed[-CANDLE_LIMIT:] if len(parsed) >= MIN_CANDLES else []
-
-
-# =====================================================
-# DOWNLOAD HISTORIES & REFRESH
-# =====================================================
-
-def download_all_histories(eligible):
-    histories, ranked = {}, []
-    clean_eligible = [item for item in eligible if is_clean_pair(item["symbol"])]
-    log(f"Scanning {len(clean_eligible)} OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
-
-    def fetch(item):
-        candles = get_candles(item["symbol"])
-        enriched = dict(item)
-        enriched["setup_score"] = score_setup_quality(candles) if candles else 0.0
-        return enriched, candles
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = {pool.submit(fetch, item): item for item in clean_eligible}
-        for future in as_completed(futures):
-            try:
-                item, candles = future.result()
-                if candles:
-                    histories[item["symbol"]] = candles
-                    ranked.append(item)
-            except Exception as exc:
-                log(f"History error {futures[future]['symbol']}: {exc}")
-
-    ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
-    return histories, ranked
-
-
-def refresh_ranked_pairs(eligible, histories):
-    ranked = []
-    for item in eligible:
-        sym = item["symbol"]
-        if not is_clean_pair(sym):
-            continue
-        try:
-            candles = get_candles(sym)
-            if candles:
-                histories[sym] = candles
-                row = dict(item)
-                row["setup_score"] = score_setup_quality(candles)
-                ranked.append(row)
-        except Exception as exc:
-            log(f"Refresh error {sym}: {exc}")
-
-    ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
-    return ranked or None
-
-
-def build_live_window(symbol, histories, current_bar):
-    hist = histories.get(symbol, [])
-    clean = [c for c in hist if c["time"] < current_bar["time"]]
-    return clean[-(CANDLE_LIMIT - 1):] + [dict(current_bar)]
-
-
-def finalize_pending_trade(pending, last_prices):
-    sym = pending["symbol"]
-    entry = pending.get("entry_price")
-    exit_price = pending.get("last_price") or last_prices.get(sym)
-
-    if entry is None or exit_price is None:
-        log(f"{sym}: no entry/exit tick; result not reported")
-        return
-
-    is_win = (
-        (pending["direction"] == "CALL" and exit_price > entry)
-        or (pending["direction"] == "PUT" and exit_price < entry)
-    )
-    handle_trade_result(sym, pending["payout"], is_win, entry, exit_price)
-    log(f"{sym}: estimated result {'WIN' if is_win else 'LOSS'}")
-
-
-# =====================================================
-# LIVE STREAM
-# =====================================================
-
-def run_live_stream(monitored, histories, current_bars, deadline):
-    symbols = [x["symbol"] for x in monitored if is_clean_pair(x["symbol"])]
-    if not symbols:
-        return "rescan"
-
-    payout_map = {x["symbol"]: x["payout"] for x in monitored}
-    response = api_get("/v1/stream", params={"venue": VENUE, "symbol": ",".join(symbols)}, stream=True)
-
-    connected_symbols = set()
-    last_prices = {}
-    signals_sent = 0
-    locked_order = None
-    staged_at = {}
-    confirm_hits = {}
-    active_trade = None
-    event_name = ""
-
-    def emit_final_signal(sym, bar_time, quote, sec_left, signal_data):
-        nonlocal signals_sent, active_trade, locked_order
-
-        live_payout = get_live_payout(sym)
-        if live_payout is None or live_payout < MIN_PAYOUT:
-            log(f"{sym}: SIGNAL BLOCKED — live payout={live_payout}% < {MIN_PAYOUT:.0f}%")
-            if locked_order and locked_order["symbol"] == sym:
-                send_cancelled_pair_alert(sym, locked_order["direction"])
-                locked_order = None
-            return False
-
-        payout_map[sym] = live_payout
-        payout = live_payout
-        entry_ts = compute_entry_timestamp(bar_time)
-
-        allowed, reason = can_send_signal(sym, entry_ts, commit=False)
-        if not allowed:
-            log(f"{sym}: signal blocked: {reason}")
-            return False
-
-        entry_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
-        msg = format_signal_message(sym, payout, entry_str, signal_data, quote)
-        if not send_telegram_fn(msg):
-            return False
-
-        can_send_signal(sym, entry_ts, commit=True)
-        signals_sent += 1
-
-        active_trade = {
-            "symbol": sym,
-            "payout": payout,
-            "direction": signal_data["direction"],
-            "entry_time": entry_ts,
-            "expiry_time": entry_ts + EXPIRATION,
-            "entry_price": None,
-            "last_price": quote,
-        }
-        locked_order = None
-        confirm_hits.clear()
-
-        log(
-            f"{sym}: FINAL {signal_data['direction']} payout={payout:.0f}% win={signal_data['win_prob']}% "
-            f"{signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}"
-        )
-        return True
-
-    log("Stream monitoring: " + ", ".join(symbols))
-
-    try:
-        for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
-            now = datetime.now(USER_TZ).timestamp()
-
-            if active_trade and now >= active_trade["expiry_time"] + 3:
-                finalize_pending_trade(active_trade, last_prices)
-                return "stop"
-            if signals_sent >= MAX_SIGNALS_PER_RUN and active_trade is None:
-                return "stop"
-            if active_trade is None and locked_order is None and time.time() - last_scan_time >= RESCAN_INTERVAL:
-                return "rescan"
-            if active_trade is None and locked_order is None and now >= deadline:
-                return "stop"
-
-            if not raw_line:
-                event_name = ""
-                continue
-
-            line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, bytes) else raw_line.strip()
-            if not line or line.startswith(":"):
-                continue
-            if line.startswith("event:"):
-                event_name = line[6:].strip()
-                continue
-            if not line.startswith("data:"):
-                continue
-
-            try:
-                data = json.loads(line[5:].strip())
-            except json.JSONDecodeError:
-                continue
-
-            if event_name == "connected":
-                connected_symbols = set(data.get("symbols", []))
-                log("Connected: " + ", ".join(sorted(connected_symbols)))
-                continue
-
-            if event_name != "tick":
-                continue
-
-            symbol = data.get("symbol")
-            if connected_symbols and symbol not in connected_symbols:
-                continue
-
-            try:
-                price = float(data["price"])
-                feed_time = normalize_ts(data["time"])
-            except (KeyError, TypeError, ValueError):
-                continue
-
-            last_prices[symbol] = price
-
-            if active_trade:
-                if symbol == active_trade["symbol"]:
-                    active_trade["last_price"] = price
-                    if active_trade["entry_price"] is None and feed_time >= active_trade["entry_time"]:
-                        active_trade["entry_price"] = price
-                        log(f"{symbol}: entry quote {format_price(price)}")
-                    if feed_time >= active_trade["expiry_time"]:
-                        finalize_pending_trade(active_trade, last_prices)
-                        return "stop"
-                continue
-
-            bucket = (feed_time // TIMEFRAME) * TIMEFRAME
-
-            if symbol not in current_bars:
-                hist = histories.get(symbol, [])
-                matching = [c for c in hist if c["time"] == bucket]
-                histories[symbol] = [c for c in hist if c["time"] < bucket]
-                base = matching[-1] if matching else None
-                current_bars[symbol] = {
-                    "time": bucket,
-                    "open": base["open"] if base else price,
-                    "high": max(base["high"], price) if base else price,
-                    "low": min(base["low"], price) if base else price,
-                    "close": price,
-                }
-                continue
-
-            current = current_bars[symbol]
-
-            if bucket > current["time"]:
-                closed_bar = dict(current)
-                histories.setdefault(symbol, []).append(closed_bar)
-                histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
-
-                if locked_order and locked_order["symbol"] == symbol and locked_order["bar_time"] == closed_bar["time"]:
-                    hits = confirm_hits.get((symbol, closed_bar["time"], locked_order["direction"]), 0)
-                    signal, diag = evaluate_candles_pullback(
-                        histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]), confirm_hits=hits
-                    )
-                    if signal and hits >= MIN_CONFIRM_HITS:
-                        if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
-                            active_trade["entry_price"] = price
-                    else:
-                        log(f"{symbol}: pre-alert cancelled: {diag}")
-                        send_cancelled_pair_alert(symbol, locked_order["direction"])
-                        locked_order = None
-
-                current_bars[symbol] = {"time": bucket, "open": price, "high": price, "low": price, "close": price}
-                current = current_bars[symbol]
-                if active_trade:
-                    continue
-            else:
-                current["high"] = max(current["high"], price)
-                current["low"] = min(current["low"], price)
-                current["close"] = price
-
-            seconds_left = (current["time"] + TIMEFRAME) - feed_time
-
-            if locked_order is None and PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX:
-                if now - staged_at.get(symbol, 0) >= 2:
-                    staged_at[symbol] = now
-                    window = build_live_window(symbol, histories, current)
-                    signal, diag = evaluate_candles_pullback(
-                        window, symbol, compute_entry_timestamp(current["time"]), confirm_hits=1
-                    )
-                    log(f"{symbol} ({int(seconds_left)}s): {diag}")
-                    if signal:
-                        entry_str = datetime.fromtimestamp(compute_entry_timestamp(current["time"]), tz=USER_TZ).strftime("%I:%M:%S %p")
-                        payout = payout_map.get(symbol, MIN_PAYOUT)
-                        locked_order = {"symbol": symbol, "bar_time": current["time"], "direction": signal["direction"]}
-                        send_pre_signal_pair_alert(symbol, payout, entry_str, seconds_left, signal["direction"])
-
-            if locked_order and symbol != locked_order["symbol"]:
-                continue
-
-            if CONFIRM_WINDOW_MIN <= seconds_left <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
-                key = (symbol, current["time"], locked_order["direction"] if locked_order else "")
-                next_hits = confirm_hits.get(key, 0) + 1
-                window = build_live_window(symbol, histories, current)
-                signal, diag = evaluate_candles_pullback(
-                    window, symbol, compute_entry_timestamp(current["time"]), confirm_hits=next_hits
-                )
-                if signal:
-                    key = (symbol, current["time"], signal["direction"])
-                    confirm_hits[key] = confirm_hits.get(key, 0) + 1
-                    if confirm_hits[key] >= MIN_CONFIRM_HITS:
-                        current["final_verified"] = True
-                        emit_final_signal(symbol, current["time"], price, seconds_left, signal)
-                elif seconds_left <= 1.0:
-                    current["final_verified"] = True
-                    if locked_order and locked_order["symbol"] == symbol:
-                        log(f"{symbol}: final check failed: {diag}")
-                        send_cancelled_pair_alert(symbol, locked_order["direction"])
-                        locked_order = None
-
-    finally:
-        response.close()
-
-    return "stop" if signals_sent >= MAX_SIGNALS_PER_RUN else "reconnect"
-
-
-# =====================================================
-# SYMBOL RETRY & MAIN
-# =====================================================
-
-def fetch_eligible_with_retry(deadline):
-    while True:
-        try:
-            return get_eligible_symbols()
-        except Exception as exc:
-            remaining = deadline - datetime.now(USER_TZ).timestamp()
-            if remaining <= 3:
-                raise
-            wait = min(4.0, max(1.0, remaining - 1.0))
-            log(f"Symbols request failed ({exc}); retrying in {wait:.1f}s")
-            time.sleep(wait)
-
-
-def main():
-    global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} | min payout {MIN_PAYOUT:.0f}%")
-
-    if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
-        sys.exit(1)
-
-    deadline = datetime.now(USER_TZ).timestamp() + MAX_WAIT_SECONDS
-    try:
-        eligible = fetch_eligible_with_retry(deadline)
-    except Exception as exc:
-        log(f"Unable to load eligible symbols: {exc}")
-        sys.exit(0)
-
-    if not eligible:
-        log(f"No open OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
-        sys.exit(0)
-
-    histories, ranked = download_all_histories(eligible)
-    if not ranked:
-        log("No usable candle history available")
-        sys.exit(0)
-
-    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
-    current_bars = {}
-    reconnects = 0
-    last_scan_time = time.time()
-
-    log("Selected: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in ranked[:active_limit]))
-
-    while datetime.now(USER_TZ).timestamp() < deadline:
-        try:
-            status = run_live_stream(ranked[:active_limit], histories, current_bars, deadline)
-            if status == "stop":
-                break
-            if status == "rescan":
-                log("Refreshing pair ranking...")
-                refreshed = refresh_ranked_pairs(eligible, histories)
-                if refreshed:
-                    ranked = refreshed
-                    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
-                    current_bars.clear()
-                last_scan_time = time.time()
-                continue
-            reconnects += 1
-            if reconnects > MAX_RECONNECTS:
-                break
-            time.sleep(min(7.0, max(2.0, deadline - datetime.now(USER_TZ).timestamp())))
-        except StreamBadRequestError as exc:
-            log(f"Stream rejected request: {exc}")
-            if active_limit > 1:
-                active_limit -= 1
-                time.sleep(1.5)
-                continue
-            break
-        except StreamRateLimitError as exc:
-            reconnects += 1
-            if reconnects > MAX_RECONNECTS:
-                break
-            wait = min(exc.retry_after, max(0, deadline - datetime.now(USER_TZ).timestamp()))
-            if wait <= 2:
-                break
-            log(f"Rate limited; waiting {wait}s")
-            time.sleep(wait)
-        except Exception as exc:
-            reconnects += 1
-            log(f"Stream error: {exc}")
-            if reconnects > MAX_RECONNECTS:
-                break
-            time.sleep(min(7.0, max(2.0, deadline - datetime.now(USER_TZ).timestamp())))
-
-    log(f"{VERSION} finished")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        log("Stopped by user")
+        return None, "VETO_
