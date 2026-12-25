@@ -11,13 +11,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (8/10 + HARD GATES)
-# HMA9/21 + VWAP30 + CCI14 + CHOP14(GATE) + KC20 + WR14 + DON14 + ACCEL_PPO + KIJUN_CHIKOU + ATR_STOP
+# ROMARIO PRO — 10 INDICATORS (8/10 + HARD GATES + VETO)
+# HMA9/21 + VWAP30 + CCI14 + CHOP14(<=47) + KC20(20-80%) + WR14 + DON14 + ACCEL_PPO + KIJUN_CHIKOU(VETO) + ATR_STOP
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 8/10 (ACCEL-IMPULSE + CHOP-GATE + NO-LATE-PUT)"
+VERSION = "ROMARIO PRO 8/10 (CHOP<=47 + KC-ZONE + KUMO-VETO + ACCEL)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -54,13 +54,15 @@ CCI_PERIOD = 14
 CCI_MIN_ABS_GUARD = 150.0  # Block late exhaustion beyond +/-150
 
 CHOP_PERIOD = 14
-CHOP_MAX = 52.0  # Hard gate: must be <= 52
+CHOP_MAX = 47.0  # Tightened Hard Gate: must be <= 47
 
 KC_PERIOD = 20
 KC_EMA_PERIOD = 20
 KC_ATR_PERIOD = 14
 KC_MULT = 1.5
 KC_TOUCH_TOLERANCE = 0.0018
+KC_CALL_MAX_POS = 0.80  # Block CALL in top 20% of channel
+KC_PUT_MIN_POS = 0.20   # Block PUT in bottom 20% of channel
 
 WR_PERIOD = 14
 WR_CALL_MAX_EXTREME = -12.0
@@ -68,7 +70,6 @@ WR_PUT_MIN_EXTREME = -88.0
 
 DON_PERIOD = 14
 
-# Replaced PPO_GREEN_EXPAND / PPO_RED_EXPAND with Acceleration Impulse
 PPO_FAST = 6
 PPO_SLOW = 13
 PPO_SIGNAL = 5
@@ -148,7 +149,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-8of10/5.2",
+            "User-Agent": "RomarioPro-8of10/5.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -301,7 +302,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon ({MIN_STRATEGIES_PASS}/10 ACCEL + CHOP<=52 + Guards).\n"
+        f"⏳ Siyal final ap tann konfimasyon ({MIN_STRATEGIES_PASS}/10 ACCEL + CHOP<=47 + KC/KUMO Veto).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -330,7 +331,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"📊 VWAP30:  {format_price(signal_data['vwap30'])}\n"
         f"📉 CCI14:   {signal_data['cci14']:.2f} (prev {signal_data['cci_prev']:.2f})\n"
         f"🧱 CHOP14:  {signal_data['chop14']:.2f}\n"
-        f"🎈 KC(20,1.5): {format_price(signal_data['kc_lower'])} / {format_price(signal_data['kc_upper'])}\n"
+        f"🎈 KC(20,1.5): {format_price(signal_data['kc_lower'])} / {format_price(signal_data['kc_upper'])} (pos {signal_data['kc_pos']:.2f})\n"
         f"🌀 WR14:    {signal_data['wr14']:.1f} (prev {signal_data['wr_prev']:.1f})\n"
         f"📐 DON14:   {format_price(signal_data['don_mid'])}\n"
         f"📶 ACCEL(6,13,5): {signal_data['ppo_vote'] or '-'} | {signal_data['ppo_state']} (H={signal_data['ppo_hist']:.6f})\n"
@@ -516,7 +517,6 @@ def calculate_accel_impulse(candles, fast=6, slow=13, signal=5):
     h_prev1 = ppo_line[-2] - sig_line[-2]
     h_curr = ppo_line[-1] - sig_line[-1]
 
-    # Acceleration impulse: steady slope without parabolic exhaustion spike
     green_impulse = (
         h_curr > 0
         and h_curr > h_prev1 > h_prev2
@@ -599,7 +599,7 @@ def has_exhaustion_wick(candle, direction, ratio=1.6):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (8/10 + HARD GATES)
+# MAIN SIGNAL EVALUATION (8/10 + HARD GATES + VETO)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -637,8 +637,10 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
 
     hma9, hma21 = hma9_s[-1], hma21_s[-1]
     kc_lower, kc_mid, kc_upper = kc
+    kc_range = max(kc_upper - kc_lower, 1e-9)
     prev_wr, curr_wr = wr
     last = candles[-1]
+    kc_pos = (last["close"] - kc_lower) / kc_range
     is_green = last["close"] > last["open"]
     is_red = last["close"] < last["open"]
 
@@ -661,7 +663,6 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     chop_call = hma9 > hma21
     chop_put = hma9 < hma21
 
-    # Hard Gate 2: no entering after piercing outside KC bands
     kc_call = (kc_lower <= last["close"] <= kc_mid) and (last["low"] <= kc_lower * (1.0 + KC_TOUCH_TOLERANCE)) and is_green
     kc_put = (kc_mid <= last["close"] <= kc_upper) and (last["high"] >= kc_upper * (1.0 - KC_TOUCH_TOLERANCE)) and is_red
 
@@ -693,14 +694,22 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         if REQUIRE_ACCEL_IMPULSE and accel_state != "ACCEL_GREEN_IMPULSE":
             return None, f"ACCEL_TRAP_CALL | state={accel_state}"
         if last["close"] < kc_lower:
-            return None, f"KC_BREAK_CALL_BLOCKED"
+            return None, "KC_BREAK_CALL_BLOCKED"
+        if kc_pos > KC_CALL_MAX_POS:
+            return None, f"KC_TOP_EXHAUSTION_CALL | pos={kc_pos:.2f}"
+        if kumo_vote == "PUT":
+            return None, "KUMO_CONFLICT_CALL"
     elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
         direction = "PUT"
         passed = put_votes
         if REQUIRE_ACCEL_IMPULSE and accel_state != "ACCEL_RED_IMPULSE":
             return None, f"ACCEL_TRAP_PUT | state={accel_state}"
         if last["close"] > kc_upper:
-            return None, f"KC_BREAK_PUT_BLOCKED"
+            return None, "KC_BREAK_PUT_BLOCKED"
+        if kc_pos < KC_PUT_MIN_POS:
+            return None, f"KC_BOTTOM_EXHAUSTION_PUT | pos={kc_pos:.2f}"
+        if kumo_vote == "CALL":
+            return None, "KUMO_CONFLICT_PUT"
     else:
         return None, f"NO_SETUP | CALL={call_votes} PUT={put_votes} | CHOP={chop14:.1f}"
 
@@ -739,6 +748,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "chop14": chop14,
         "kc_lower": kc_lower,
         "kc_upper": kc_upper,
+        "kc_pos": kc_pos,
         "wr14": curr_wr,
         "wr_prev": prev_wr,
         "don_mid": don_mid,
@@ -748,11 +758,11 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "kijun26": kijun26,
         "chikou_vote": chikou_vote,
         "atr_stop": atr_stop,
-    }, f"VALID_{direction} | win={prob_int}% | CHOP={chop14:.1f} | {accel_state}"
+    }, f"VALID_{direction} | win={prob_int}% | CHOP={chop14:.1f} | KC_POS={kc_pos:.2f} | {accel_state}"
 
 
 # =====================================================
-# SETUP QUALITY, API & STREAM (IDENTICAL SAFE ENGINE)
+# SETUP QUALITY, API & STREAM
 # =====================================================
 
 def score_setup_quality(candles):
