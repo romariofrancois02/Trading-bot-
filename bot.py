@@ -13,14 +13,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 11 NEW INSTRUCTIONS (8/10 + 0 CONTRA + M5/SWEEP)
-# 1.KELTNER 2.AO 3.CMF 4.AROON 5.VORTEX 6.HMA16 7.ELDER 8.DPO 9.FVG 10.BODY
+# ROMARIO PRO — 11 NEW INSTRUCTIONS (8/10 + 0-CONTRA + 2 PILLARS + CMF + STRONGEST)
+# 1.KELTNER(MANDATORY) 2.AO 3.CMF(MANDATORY) 4.AROON 5.VORTEX
+# 6.HMA16(MANDATORY) 7.ELDER 8.DPO 9.FVG 10.BODY
 # + 11. M5 HMA16 CONFIRMATION + LIQUIDITY SWEEP VETO
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 11-NEW (8/10 + 0-CONTRA + M5-HMA16 + SWEEP)"
+VERSION = "ROMARIO PRO 11-NEW (8/10 + HMA16/KC/CMF + STRONGEST)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -43,6 +44,8 @@ M5_CANDLE_LIMIT = 80
 
 MIN_NEW_VOTES = 8
 TOTAL_NEW_VOTES = 10
+
+REQUIRE_MANDATORY_CMF = True
 
 WHIPSAW_LOOKBACK = 4
 EXHAUSTION_WICK_RATIO = 1.6
@@ -110,7 +113,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-11New/6.0",
+            "User-Agent": "RomarioPro-11New/6.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -260,10 +263,10 @@ def send_telegram_fn(message):
     return False
 
 
-def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
+def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction, strength_score):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Ap tann konfimasyon ({MIN_NEW_VOTES}/{TOTAL_NEW_VOTES} + 0 kontrè + M5 HMA16 + Sweep).\n"
+        f"💪 Fòs: {strength_score:.1f} | 2 Pilye (HMA16+KC) + CMF + M5 ok\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -271,7 +274,7 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, directi
 
 def send_cancelled_pair_alert(symbol, direction):
     return send_telegram_fn(
-        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon 11-enstriksyon pa konfime."
+        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime."
     )
 
 
@@ -285,6 +288,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
+        f"💪 Fòs siyal: {signal_data['strength_score']:.1f}\n"
         f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
         f"📊 Vòt dakò: {signal_data['passed_rules']}/{TOTAL_NEW_VOTES} (0 kontrè)\n"
         f"🧭 {vote_text}\n"
@@ -388,6 +392,7 @@ def has_exhaustion_wick(candle, direction, ratio=1.6):
 def check_11_new_instructions(df_m1, df_m5=None):
     """
     10 Nouvo Endikatè/Price Action (8/10 obligatwa, 0 vòt kontrè)
+    + 2 Pilye Obligatwa (6_HMA16 + 1_KELTNER) + 3_CMF
     + 11yèm Enstriksyon: Konfimasyon M5 (HMA 16) + Liquidity Sweep
     """
     if len(df_m1) < 50:
@@ -396,7 +401,6 @@ def check_11_new_instructions(df_m1, df_m5=None):
     close = df_m1["close"]
     high = df_m1["high"]
     low = df_m1["low"]
-    open_p = df_m1["open"]
     vol = (
         df_m1["volume"]
         if "volume" in df_m1.columns and df_m1["volume"].sum() > 0
@@ -548,6 +552,16 @@ def check_11_new_instructions(df_m1, df_m5=None):
     else:
         return None, f"VOTES_NOT_READY ({call_count}C/{put_count}P)", votes, hma16_val
 
+    # --- 2 PILYE OBLIGATWA ANNDAN 8/10 LA (HMA16 + KELTNER) ---
+    if votes.get("6_HMA16") != direction:
+        return None, "MISSING_MANDATORY_HMA16", votes, hma16_val
+
+    if votes.get("1_KELTNER") != direction:
+        return None, "MISSING_MANDATORY_KELTNER", votes, hma16_val
+
+    if REQUIRE_MANDATORY_CMF and votes.get("3_CMF") != direction:
+        return None, "MISSING_MANDATORY_CMF", votes, hma16_val
+
     # --- 11yèm ENSTRIKSYON OBLIGATWA: KONFIMASYON M5 (HMA 16) + LIQUIDITY SWEEP ---
     m5_hma_val = None
     if df_m5 is not None and len(df_m5) >= 20:
@@ -567,10 +581,21 @@ def check_11_new_instructions(df_m1, df_m5=None):
     if direction == "PUT" and price <= recent_10_low and c_last["close"] >= recent_10_low:
         return None, "VETO_FAILED_LOW_SWEEP", votes, hma16_val
 
-    return direction, f"VALID_{direction} ({max(call_count, put_count)}/{TOTAL_NEW_VOTES} + M5_CONFIRMED)", votes, m5_hma_val
+    return direction, f"VALID_{direction} ({max(call_count, put_count)}/{TOTAL_NEW_VOTES} + 2PILLARS + M5)", votes, m5_hma_val
 
 
-def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1, m5_candles=None):
+def compute_strength_score(passed, m5_confirmed, confirm_hits, payout, has_cmf):
+    score = (passed / float(TOTAL_NEW_VOTES)) * 60.0
+    if m5_confirmed:
+        score += 15.0
+    if has_cmf:
+        score += 10.0
+    score += min(15.0, confirm_hits * 7.5)
+    score += min(5.0, max(0.0, (payout - MIN_PAYOUT) * 0.5))
+    return round(score, 2)
+
+
+def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1, m5_candles=None, payout=MIN_PAYOUT):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
 
@@ -596,10 +621,15 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     hma16_series = hma(df_m1["close"], 16)
     hma16_val = float(hma16_series.iloc[-1]) if pd.notna(hma16_series.iloc[-1]) else last["close"]
 
-    ratio_score = (passed / float(TOTAL_NEW_VOTES)) * 30.0
-    m5_bonus = 8.0 if m5_hma_val is not None else 0.0
+    m5_confirmed = m5_hma_val is not None
+    has_cmf = votes.get("3_CMF") == direction
+    strength_score = compute_strength_score(passed, m5_confirmed, confirm_hits, payout, has_cmf)
+
+    ratio_score = (passed / float(TOTAL_NEW_VOTES)) * 28.0
+    m5_bonus = 8.0 if m5_confirmed else 0.0
+    cmf_bonus = 4.0 if has_cmf else 0.0
     confirm_bonus = 6.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
-    prob_int = int(max(70, min(95, round(52.0 + ratio_score + m5_bonus + confirm_bonus))))
+    prob_int = int(max(72, min(95, round(50.0 + ratio_score + m5_bonus + cmf_bonus + confirm_bonus))))
 
     grade = "GOOD SIGNAL (A+)" if prob_int >= 85 else ("GOOD SIGNAL (A)" if prob_int >= 78 else "MODERATE (B)")
 
@@ -607,6 +637,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "direction": direction,
         "win_prob": prob_int,
         "signal_grade": grade,
+        "strength_score": strength_score,
         "passed_rules": passed,
         "total_rules": TOTAL_NEW_VOTES,
         "votes": votes,
@@ -614,19 +645,19 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "candle_time": last["time"],
         "hma16": hma16_val,
         "m5_hma16": m5_hma_val,
-    }, f"{diag} | win={prob_int}%"
+    }, f"{diag} | score={strength_score:.1f} | win={prob_int}%"
 
 
 # =====================================================
 # SETUP QUALITY, API & STREAM
 # =====================================================
 
-def score_setup_quality(candles, m5_candles=None):
+def score_setup_quality(candles, m5_candles=None, payout=MIN_PAYOUT):
     if len(candles) < MIN_CANDLES:
         return 0.0
-    signal, _ = evaluate_candles_pullback(candles, m5_candles=m5_candles)
+    signal, _ = evaluate_candles_pullback(candles, m5_candles=m5_candles, payout=payout)
     if signal:
-        return 100.0
+        return 100.0 + signal["strength_score"]
     df_m1 = candles_to_df(candles)
     df_m5 = candles_to_df(m5_candles) if m5_candles else build_m5_df_from_m1(df_m1)
     _, _, votes, _ = check_11_new_instructions(df_m1, df_m5)
@@ -707,7 +738,7 @@ def download_all_histories(eligible):
         candles = get_candles(sym)
         m5_candles = get_m5_candles(sym) if candles else []
         enriched = dict(item)
-        enriched["setup_score"] = score_setup_quality(candles, m5_candles) if candles else 0.0
+        enriched["setup_score"] = score_setup_quality(candles, m5_candles, item["payout"]) if candles else 0.0
         return enriched, candles, m5_candles
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -741,7 +772,7 @@ def refresh_ranked_pairs(eligible, histories, m5_histories):
                 if m5_candles:
                     m5_histories[sym] = m5_candles
                 row = dict(item)
-                row["setup_score"] = score_setup_quality(candles, m5_candles)
+                row["setup_score"] = score_setup_quality(candles, m5_candles, item["payout"])
                 ranked.append(row)
         except Exception as exc:
             log(f"Refresh error {sym}: {exc}")
@@ -872,7 +903,8 @@ def run_live_stream(monitored, histories, m5_histories, current_bars, deadline):
                     hits = confirm_hits.get((symbol, closed_bar["time"], locked_order["direction"]), 0)
                     signal, diag = evaluate_candles_pullback(
                         histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]),
-                        confirm_hits=hits, m5_candles=m5_histories.get(symbol)
+                        confirm_hits=hits, m5_candles=m5_histories.get(symbol),
+                        payout=payout_map.get(symbol, MIN_PAYOUT)
                     )
                     if signal and signal["direction"] == locked_order["direction"] and hits >= MIN_CONFIRM_HITS:
                         if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
@@ -886,27 +918,41 @@ def run_live_stream(monitored, histories, m5_histories, current_bars, deadline):
             current["low"] = min(current["low"], price)
             current["close"] = price
             seconds_left = (current["time"] + TIMEFRAME) - feed_time
-            if locked_order is None and PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX and now - staged_at.get(symbol, 0) >= 2:
+
+            if PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX and now - staged_at.get(symbol, 0) >= 2:
                 staged_at[symbol] = now
                 window = build_live_window(symbol, histories, current)
+                payout = payout_map.get(symbol, MIN_PAYOUT)
                 signal, diag = evaluate_candles_pullback(
                     window, symbol, compute_entry_timestamp(current["time"]),
-                    confirm_hits=1, m5_candles=m5_histories.get(symbol)
+                    confirm_hits=1, m5_candles=m5_histories.get(symbol), payout=payout
                 )
                 log(f"{symbol} ({int(seconds_left)}s): {diag}")
                 if signal:
-                    entry_str = datetime.fromtimestamp(compute_entry_timestamp(current["time"]), tz=USER_TZ).strftime("%I:%M:%S %p")
-                    locked_order = {"symbol": symbol, "bar_time": current["time"], "direction": signal["direction"]}
-                    send_pre_signal_pair_alert(symbol, payout_map.get(symbol, MIN_PAYOUT), entry_str, seconds_left, signal["direction"])
+                    # Keep only the strongest candidate across monitored pairs
+                    if locked_order is None or signal["strength_score"] > locked_order.get("strength_score", 0.0):
+                        if locked_order and locked_order["symbol"] != symbol:
+                            send_cancelled_pair_alert(locked_order["symbol"], locked_order["direction"])
+                        entry_str = datetime.fromtimestamp(compute_entry_timestamp(current["time"]), tz=USER_TZ).strftime("%I:%M:%S %p")
+                        locked_order = {
+                            "symbol": symbol,
+                            "bar_time": current["time"],
+                            "direction": signal["direction"],
+                            "strength_score": signal["strength_score"],
+                        }
+                        send_pre_signal_pair_alert(symbol, payout, entry_str, seconds_left, signal["direction"], signal["strength_score"])
+
             if locked_order and symbol != locked_order["symbol"]:
                 continue
+
             if CONFIRM_WINDOW_MIN <= seconds_left <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
                 key = (symbol, current["time"], locked_order["direction"] if locked_order else "")
                 next_hits = confirm_hits.get(key, 0) + 1
                 window = build_live_window(symbol, histories, current)
                 signal, diag = evaluate_candles_pullback(
                     window, symbol, compute_entry_timestamp(current["time"]),
-                    confirm_hits=next_hits, m5_candles=m5_histories.get(symbol)
+                    confirm_hits=next_hits, m5_candles=m5_histories.get(symbol),
+                    payout=payout_map.get(symbol, MIN_PAYOUT)
                 )
                 if signal:
                     if locked_order and locked_order["symbol"] == symbol and signal["direction"] != locked_order["direction"]:
