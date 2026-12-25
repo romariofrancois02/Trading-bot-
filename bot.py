@@ -14,13 +14,13 @@ from datetime import datetime, timezone, timedelta
 # =====================================================
 # ROMARIO PRO — 3-STAGE FUNNEL (11 NEW INSTRUCTIONS)
 # Stage 1: 6_HMA16 (MANDATORY) + 1_KELTNER (MANDATORY) + M5 HMA16
-# Stage 2: Momentum >= 3/5 (AO, CMF, AROON, VORTEX, ELDER) + CMF MANDATORY
+# Stage 2: Momentum >= 3/5 (AO, CMF, AROON, VORTEX, ELDER)
 # Stage 3: DPO + FVG + BODY + Liquidity Sweep + Whipsaw + Wick Guards
-# Rule: >= 8/10 votes, 0 contra votes, strongest signal wins
+# Rule: >= 7/10 votes, 0 contra votes, strongest signal wins
 # M1 | EXPIRATION 60s | OTC (Manual alerts only)
 # =====================================================
 
-VERSION = "ROMARIO PRO 3-STAGE (8/10 + 0-CONTRA + M5 + STRONGEST)"
+VERSION = "ROMARIO PRO 3-STAGE (7/10 + 0-CONTRA + M5 + STRONGEST)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -45,7 +45,7 @@ MIN_NEW_VOTES = 7
 TOTAL_NEW_VOTES = 10
 MIN_STAGE2_MOMENTUM = 3
 
-REQUIRE_MANDATORY_CMF = True
+REQUIRE_MANDATORY_CMF = False
 WHIPSAW_LOOKBACK = 4
 EXHAUSTION_WICK_RATIO = 1.6
 
@@ -112,7 +112,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-3Stage/7.0",
+            "User-Agent": "RomarioPro-3Stage/7.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -535,19 +535,20 @@ def check_3_stage_funnel(df_m1, df_m5=None):
     votes, hma16_val = compute_votes(df_m1)
     call_count = sum(1 for v in votes.values() if v == "CALL")
     put_count = sum(1 for v in votes.values() if v == "PUT")
+    tally = f"{call_count}C/{put_count}P"
 
     if call_count >= MIN_NEW_VOTES and put_count == 0:
         direction = "CALL"
     elif put_count >= MIN_NEW_VOTES and call_count == 0:
         direction = "PUT"
     else:
-        return None, f"VOTES_NOT_READY ({call_count}C/{put_count}P)", votes, hma16_val
+        return None, f"VOTES_NOT_READY ({tally})", votes, hma16_val
 
     # Stage 1: Trend pillars + M5 HMA16
     if votes.get("6_HMA16") != direction:
-        return None, "STAGE1_MISSING_HMA16", votes, hma16_val
+        return None, f"STAGE1_MISSING_HMA16 ({tally})", votes, hma16_val
     if votes.get("1_KELTNER") != direction:
-        return None, "STAGE1_MISSING_KELTNER", votes, hma16_val
+        return None, f"STAGE1_MISSING_KELTNER ({tally})", votes, hma16_val
 
     m5_hma_val = None
     if df_m5 is not None and len(df_m5) >= 20:
@@ -556,17 +557,17 @@ def check_3_stage_funnel(df_m1, df_m5=None):
         m5_price = float(df_m5["close"].iloc[-1])
         if m5_hma_val is not None:
             if direction == "CALL" and m5_price <= m5_hma_val:
-                return None, "STAGE1_VETO_M5_CALL", votes, hma16_val
+                return None, f"STAGE1_VETO_M5_CALL ({tally})", votes, hma16_val
             if direction == "PUT" and m5_price >= m5_hma_val:
-                return None, "STAGE1_VETO_M5_PUT", votes, hma16_val
+                return None, f"STAGE1_VETO_M5_PUT ({tally})", votes, hma16_val
 
-    # Stage 2: Momentum funnel (>= 3/5 + CMF mandatory)
+    # Stage 2: Momentum funnel (>= 3/5)
     stage2_keys = ("2_AO", "3_CMF", "4_AROON", "5_VORTEX", "7_ELDER")
     stage2_hits = sum(1 for k in stage2_keys if votes.get(k) == direction)
     if stage2_hits < MIN_STAGE2_MOMENTUM:
-        return None, f"STAGE2_MOMENTUM_LOW ({stage2_hits}/5)", votes, hma16_val
+        return None, f"STAGE2_MOMENTUM_LOW ({stage2_hits}/5 | {tally})", votes, hma16_val
     if REQUIRE_MANDATORY_CMF and votes.get("3_CMF") != direction:
-        return None, "STAGE2_MISSING_CMF", votes, hma16_val
+        return None, f"STAGE2_MISSING_CMF ({tally})", votes, hma16_val
 
     # Stage 3: Liquidity Sweep veto
     price = float(df_m1["close"].iloc[-1])
@@ -574,9 +575,9 @@ def check_3_stage_funnel(df_m1, df_m5=None):
     recent_10_high = df_m1["high"].iloc[-12:-2].max()
     recent_10_low = df_m1["low"].iloc[-12:-2].min()
     if direction == "CALL" and price >= recent_10_high and c_last["close"] <= recent_10_high:
-        return None, "STAGE3_VETO_HIGH_SWEEP", votes, hma16_val
+        return None, f"STAGE3_VETO_HIGH_SWEEP ({tally})", votes, hma16_val
     if direction == "PUT" and price <= recent_10_low and c_last["close"] >= recent_10_low:
-        return None, "STAGE3_VETO_LOW_SWEEP", votes, hma16_val
+        return None, f"STAGE3_VETO_LOW_SWEEP ({tally})", votes, hma16_val
 
     return direction, f"VALID_{direction} ({max(call_count, put_count)}/{TOTAL_NEW_VOTES} + S2:{stage2_hits}/5)", votes, m5_hma_val
 
