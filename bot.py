@@ -13,14 +13,14 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — 3-STAGE FUNNEL (11 NEW INSTRUCTIONS)
-# Stage 1: 6_HMA16 (MANDATORY) + 1_KELTNER (MANDATORY) + M5 HMA16
+# Stage 1: 6_HMA16 (MANDATORY) + 1_KELTNER (MANDATORY, 2.0*ATR) + M5 HMA16
 # Stage 2: Momentum >= 3/5 (AO, CMF, AROON, VORTEX, ELDER)
 # Stage 3: DPO + FVG + BODY + Liquidity Sweep + Whipsaw + Wick Guards
-# Rule: >= 7/10 votes, 0 contra votes, strongest signal wins
+# Rule: >= 7/10 votes, 0 contra votes, strongest signal wins, PREPARE ALWAYS FIRST
 # M1 | EXPIRATION 60s | OTC (Manual alerts only)
 # =====================================================
 
-VERSION = "ROMARIO PRO 3-STAGE (7/10 + 0-CONTRA + M5 + STRONGEST)"
+VERSION = "ROMARIO PRO 3-STAGE (7/10 + 0-CONTRA + KC2.0 + PREPARE-FIRST)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -45,6 +45,7 @@ MIN_NEW_VOTES = 7
 TOTAL_NEW_VOTES = 10
 MIN_STAGE2_MOMENTUM = 3
 
+KC_MULT = 2.0
 REQUIRE_MANDATORY_CMF = False
 WHIPSAW_LOOKBACK = 4
 EXHAUSTION_WICK_RATIO = 1.6
@@ -112,7 +113,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-3Stage/7.1",
+            "User-Agent": "RomarioPro-3Stage/7.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -265,7 +266,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction, strength_score):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"💪 Fòs: {strength_score:.1f} | 3-Stage Funnel ok\n"
+        f"💪 Fòs: {strength_score:.1f} | 3-Stage Funnel ok (pi bon an)\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -273,7 +274,7 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, directi
 
 def send_cancelled_pair_alert(symbol, direction):
     return send_telegram_fn(
-        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon 3-Stage pa konfime."
+        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon 3-Stage pa konfime oswa yon pi bon siyal parèt."
     )
 
 
@@ -400,13 +401,13 @@ def compute_votes(df_m1):
     price = float(close.iloc[-1])
     votes = {}
 
-    # 1. KELTNER
+    # 1. KELTNER (2.0 * ATR)
     kc_mid = close.ewm(span=20, adjust=False).mean().iloc[-1]
     kc_atr = compute_atr(df_m1, 10).iloc[-1]
     if pd.notna(kc_mid) and pd.notna(kc_atr):
-        if kc_mid < price < (kc_mid + 1.5 * kc_atr):
+        if kc_mid < price < (kc_mid + KC_MULT * kc_atr):
             votes["1_KELTNER"] = "CALL"
-        elif (kc_mid - 1.5 * kc_atr) < price < kc_mid:
+        elif (kc_mid - KC_MULT * kc_atr) < price < kc_mid:
             votes["1_KELTNER"] = "PUT"
         else:
             votes["1_KELTNER"] = None
@@ -801,7 +802,19 @@ def run_live_stream(monitored, histories, m5_histories, current_bars, deadline):
     response = api_get("/v1/stream", params={"venue": VENUE, "symbol": ",".join(symbols)}, stream=True)
     connected_symbols, last_prices = set(), {}
     signals_sent, locked_order, staged_at, confirm_hits, active_trade = 0, None, {}, {}, None
+    prepared_entries = set()
     event_name = ""
+
+    def ensure_prepare_sent(sym, bar_time, payout, sec_left, direction, strength_score):
+        entry_ts = compute_entry_timestamp(bar_time)
+        key = (sym, entry_ts, direction)
+        if key in prepared_entries:
+            return True
+        entry_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
+        if send_pre_signal_pair_alert(sym, payout, entry_str, sec_left, direction, strength_score):
+            prepared_entries.add(key)
+            return True
+        return False
 
     def emit_final_signal(sym, bar_time, quote, sec_left, signal_data):
         nonlocal signals_sent, active_trade, locked_order
@@ -816,6 +829,11 @@ def run_live_stream(monitored, histories, m5_histories, current_bars, deadline):
         allowed, _ = can_send_signal(sym, entry_ts, commit=False)
         if not allowed:
             return False
+        # Always send PREPARE before the final signal
+        ensure_prepare_sent(
+            sym, bar_time, live_payout, sec_left,
+            signal_data["direction"], signal_data["strength_score"]
+        )
         entry_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
         if not send_telegram_fn(format_signal_message(sym, live_payout, entry_str, signal_data, quote)):
             return False
@@ -929,14 +947,16 @@ def run_live_stream(monitored, histories, m5_histories, current_bars, deadline):
                     if locked_order is None or signal["strength_score"] > locked_order.get("strength_score", 0.0):
                         if locked_order and locked_order["symbol"] != symbol:
                             send_cancelled_pair_alert(locked_order["symbol"], locked_order["direction"])
-                        entry_str = datetime.fromtimestamp(compute_entry_timestamp(current["time"]), tz=USER_TZ).strftime("%I:%M:%S %p")
                         locked_order = {
                             "symbol": symbol,
                             "bar_time": current["time"],
                             "direction": signal["direction"],
                             "strength_score": signal["strength_score"],
                         }
-                        send_pre_signal_pair_alert(symbol, payout, entry_str, seconds_left, signal["direction"], signal["strength_score"])
+                        ensure_prepare_sent(
+                            symbol, current["time"], payout, seconds_left,
+                            signal["direction"], signal["strength_score"]
+                        )
 
             if locked_order and symbol != locked_order["symbol"]:
                 continue
@@ -984,7 +1004,7 @@ def fetch_eligible_with_retry(deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_NEW_VOTES}/{TOTAL_NEW_VOTES} (0 contra) | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_NEW_VOTES}/{TOTAL_NEW_VOTES} (0 contra) | KC {KC_MULT}x | min payout {MIN_PAYOUT:.0f}%")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials")
         sys.exit(1)
