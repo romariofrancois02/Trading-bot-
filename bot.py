@@ -42,7 +42,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 M5_CANDLE_LIMIT = 80
 
-MIN_NEW_VOTES = 6        # Mete 6 si ou vle 6/1 minimum (kite 5 pou 5/1, 6/1, 7/1, 8/1, 9/1)
+MIN_NEW_VOTES = 5        # Mete 6 si ou vle 6/1 minimum (kite 5 pou 5/1, 6/1, 7/1, 8/1, 9/1)
 MAX_CONTRA_VOTES = 1     # Aksepte 1 vòt kontrè (ex: 6/1, 7/1, 8/1, 9/1)
 TOTAL_NEW_VOTES = 10
 
