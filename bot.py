@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 11 NEW INSTRUCTIONS (8/10 + 0-CONTRA + 2 PILLARS + CMF + STRONGEST)
+# ROMARIO PRO — 11 NEW INSTRUCTIONS (5+/10 + MAX 1 CONTRA + 2 PILLARS + CMF + STRONGEST)
 # 1.KELTNER(MANDATORY) 2.AO 3.CMF(MANDATORY) 4.AROON 5.VORTEX
 # 6.HMA16(MANDATORY) 7.ELDER 8.DPO 9.FVG 10.BODY
 # + 11. M5 HMA16 CONFIRMATION + LIQUIDITY SWEEP VETO
@@ -21,7 +21,7 @@ from datetime import datetime, timezone, timedelta
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 11-NEW (8/10 + HMA16/KC/CMF + STRONGEST)"
+VERSION = "ROMARIO PRO 11-NEW (MAX 1 CONTRA + HMA16/KC/CMF)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -42,7 +42,8 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 M5_CANDLE_LIMIT = 80
 
-MIN_NEW_VOTES = 5
+MIN_NEW_VOTES = 5        # Mete 6 si ou vle 6/1 minimum (kite 5 pou 5/1, 6/1, 7/1, 8/1, 9/1)
+MAX_CONTRA_VOTES = 1     # Aksepte 1 vòt kontrè (ex: 6/1, 7/1, 8/1, 9/1)
 TOTAL_NEW_VOTES = 10
 
 REQUIRE_MANDATORY_CMF = True
@@ -113,7 +114,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-11New/6.1",
+            "User-Agent": "RomarioPro-11New/6.2",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -290,7 +291,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"💪 Fòs siyal: {signal_data['strength_score']:.1f}\n"
         f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
-        f"📊 Vòt dakò: {signal_data['passed_rules']}/{TOTAL_NEW_VOTES} (0 kontrè)\n"
+        f"📊 Vòt dakò: {signal_data['passed_rules']}/{TOTAL_NEW_VOTES} ({signal_data['contra_votes']} kontrè)\n"
         f"🧭 {vote_text}\n"
         f"⚡ HMA16 M1: {format_price(signal_data['hma16'])}\n"
         f"📈 M5 HMA16: {format_price(signal_data['m5_hma16']) if signal_data['m5_hma16'] is not None else 'N/A'}\n"
@@ -391,7 +392,7 @@ def has_exhaustion_wick(candle, direction, ratio=1.6):
 
 def check_11_new_instructions(df_m1, df_m5=None):
     """
-    10 Nouvo Endikatè/Price Action (8/10 obligatwa, 0 vòt kontrè)
+    10 Nouvo Endikatè/Price Action (>= MIN_NEW_VOTES, max MAX_CONTRA_VOTES kontrè)
     + 2 Pilye Obligatwa (6_HMA16 + 1_KELTNER) + 3_CMF
     + 11yèm Enstriksyon: Konfimasyon M5 (HMA 16) + Liquidity Sweep
     """
@@ -540,19 +541,19 @@ def check_11_new_instructions(df_m1, df_m5=None):
     else:
         votes["10_BODY"] = None
 
-    # --- KONTE VÒT YO (EGZIJE >= 8/10 AK 0 VÒT KONTRÈ) ---
+    # --- KONTE VÒT YO (EGZIJE >= MIN_NEW_VOTES AK <= MAX_CONTRA_VOTES KONTRÈ) ---
     call_count = sum(1 for v in votes.values() if v == "CALL")
     put_count = sum(1 for v in votes.values() if v == "PUT")
 
     direction = None
-    if call_count >= MIN_NEW_VOTES and put_count == 0:
+    if call_count >= MIN_NEW_VOTES and put_count <= MAX_CONTRA_VOTES:
         direction = "CALL"
-    elif put_count >= MIN_NEW_VOTES and call_count == 0:
+    elif put_count >= MIN_NEW_VOTES and call_count <= MAX_CONTRA_VOTES:
         direction = "PUT"
     else:
         return None, f"VOTES_NOT_READY ({call_count}C/{put_count}P)", votes, hma16_val
 
-    # --- 2 PILYE OBLIGATWA ANNDAN 8/10 LA (HMA16 + KELTNER) ---
+    # --- 2 PILYE OBLIGATWA (HMA16 + KELTNER) ---
     if votes.get("6_HMA16") != direction:
         return None, "MISSING_MANDATORY_HMA16", votes, hma16_val
 
@@ -581,18 +582,20 @@ def check_11_new_instructions(df_m1, df_m5=None):
     if direction == "PUT" and price <= recent_10_low and c_last["close"] >= recent_10_low:
         return None, "VETO_FAILED_LOW_SWEEP", votes, hma16_val
 
-    return direction, f"VALID_{direction} ({max(call_count, put_count)}/{TOTAL_NEW_VOTES} + 2PILLARS + M5)", votes, m5_hma_val
+    contra = put_count if direction == "CALL" else call_count
+    return direction, f"VALID_{direction} ({max(call_count, put_count)}/{contra} + 2PILLARS + M5)", votes, m5_hma_val
 
 
-def compute_strength_score(passed, m5_confirmed, confirm_hits, payout, has_cmf):
+def compute_strength_score(passed, contra_votes, m5_confirmed, confirm_hits, payout, has_cmf):
     score = (passed / float(TOTAL_NEW_VOTES)) * 60.0
+    score -= contra_votes * 6.0
     if m5_confirmed:
         score += 15.0
     if has_cmf:
         score += 10.0
     score += min(15.0, confirm_hits * 7.5)
     score += min(5.0, max(0.0, (payout - MIN_PAYOUT) * 0.5))
-    return round(score, 2)
+    return round(max(0.0, score), 2)
 
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1, m5_candles=None, payout=MIN_PAYOUT):
@@ -618,18 +621,21 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         return None, f"EXHAUSTION_WICK_BLOCKED_{direction}"
 
     passed = sum(1 for v in votes.values() if v == direction)
+    contra_votes = sum(1 for v in votes.values() if v is not None and v != direction)
+
     hma16_series = hma(df_m1["close"], 16)
     hma16_val = float(hma16_series.iloc[-1]) if pd.notna(hma16_series.iloc[-1]) else last["close"]
 
     m5_confirmed = m5_hma_val is not None
     has_cmf = votes.get("3_CMF") == direction
-    strength_score = compute_strength_score(passed, m5_confirmed, confirm_hits, payout, has_cmf)
+    strength_score = compute_strength_score(passed, contra_votes, m5_confirmed, confirm_hits, payout, has_cmf)
 
     ratio_score = (passed / float(TOTAL_NEW_VOTES)) * 28.0
+    contra_penalty = contra_votes * 5.0
     m5_bonus = 8.0 if m5_confirmed else 0.0
     cmf_bonus = 4.0 if has_cmf else 0.0
     confirm_bonus = 6.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
-    prob_int = int(max(72, min(95, round(50.0 + ratio_score + m5_bonus + cmf_bonus + confirm_bonus))))
+    prob_int = int(max(70, min(95, round(50.0 + ratio_score - contra_penalty + m5_bonus + cmf_bonus + confirm_bonus))))
 
     grade = "GOOD SIGNAL (A+)" if prob_int >= 85 else ("GOOD SIGNAL (A)" if prob_int >= 78 else "MODERATE (B)")
 
@@ -639,6 +645,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "signal_grade": grade,
         "strength_score": strength_score,
         "passed_rules": passed,
+        "contra_votes": contra_votes,
         "total_rules": TOTAL_NEW_VOTES,
         "votes": votes,
         "ref_quote": last["close"],
@@ -929,7 +936,6 @@ def run_live_stream(monitored, histories, m5_histories, current_bars, deadline):
                 )
                 log(f"{symbol} ({int(seconds_left)}s): {diag}")
                 if signal:
-                    # Keep only the strongest candidate across monitored pairs
                     if locked_order is None or signal["strength_score"] > locked_order.get("strength_score", 0.0):
                         if locked_order and locked_order["symbol"] != symbol:
                             send_cancelled_pair_alert(locked_order["symbol"], locked_order["direction"])
@@ -988,7 +994,7 @@ def fetch_eligible_with_retry(deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_NEW_VOTES}/{TOTAL_NEW_VOTES} (0 contra) | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_NEW_VOTES}+/{TOTAL_NEW_VOTES} (max {MAX_CONTRA_VOTES} contra) | min payout {MIN_PAYOUT:.0f}%")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials")
         sys.exit(1)
