@@ -6,23 +6,27 @@ import math
 import logging
 import threading
 import requests
+import numpy as np
+import pandas as pd
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (8/10 + HARD GATES + VETO)
-# HMA9/21 + VWAP30 + CCI14 + CHOP14(<=47) + KC20(20-80%) + WR14 + DON14 + ACCEL_PPO + KIJUN_CHIKOU(VETO) + ATR_STOP
+# ROMARIO PRO — 11 NEW INSTRUCTIONS (8/10 + 0 CONTRA + M5/SWEEP)
+# 1.KELTNER 2.AO 3.CMF 4.AROON 5.VORTEX 6.HMA16 7.ELDER 8.DPO 9.FVG 10.BODY
+# + 11. M5 HMA16 CONFIRMATION + LIQUIDITY SWEEP VETO
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 8/10 (CHOP<=47 + KC-ZONE + KUMO-VETO + ACCEL)"
+VERSION = "ROMARIO PRO 11-NEW (8/10 + 0-CONTRA + M5-HMA16 + SWEEP)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
 
 TIMEFRAME = 60
+M5_TIMEFRAME = 300
 EXPIRATION = 60
 
 MIN_PAYOUT = 92.0
@@ -35,54 +39,11 @@ RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 85
+M5_CANDLE_LIMIT = 80
 
-TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 8
+MIN_NEW_VOTES = 8
+TOTAL_NEW_VOTES = 10
 
-# =====================================================
-# INDICATOR PARAMETERS (M1)
-# =====================================================
-
-HMA_FAST_PERIOD = 9
-HMA_SLOW_PERIOD = 21
-HMA_BOUNCE_TOLERANCE = 0.0018
-
-VWAP_PERIOD = 30
-VWAP_BOUNCE_TOLERANCE = 0.0018
-
-CCI_PERIOD = 14
-CCI_MIN_ABS_GUARD = 150.0  # Block late exhaustion beyond +/-150
-
-CHOP_PERIOD = 14
-CHOP_MAX = 47.0  # Tightened Hard Gate: must be <= 47
-
-KC_PERIOD = 20
-KC_EMA_PERIOD = 20
-KC_ATR_PERIOD = 14
-KC_MULT = 1.5
-KC_TOUCH_TOLERANCE = 0.0018
-KC_CALL_MAX_POS = 0.80  # Block CALL in top 20% of channel
-KC_PUT_MIN_POS = 0.20   # Block PUT in bottom 20% of channel
-
-WR_PERIOD = 14
-WR_CALL_MAX_EXTREME = -12.0
-WR_PUT_MIN_EXTREME = -88.0
-
-DON_PERIOD = 14
-
-PPO_FAST = 6
-PPO_SLOW = 13
-PPO_SIGNAL = 5
-REQUIRE_ACCEL_IMPULSE = True
-MAX_ACCEL_SPIKE_RATIO = 2.6  # Block parabolic exhaustion spikes
-
-KIJUN_PERIOD = 26
-CHIKOU_SHIFT = 26
-
-ATR_STOP_PERIOD = 10
-ATR_STOP_MULT = 2.0
-
-MAX_CHASE_DIST = 0.0015
 WHIPSAW_LOOKBACK = 4
 EXHAUSTION_WICK_RATIO = 1.6
 
@@ -149,7 +110,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-8of10/5.3",
+            "User-Agent": "RomarioPro-11New/6.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -302,7 +263,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon ({MIN_STRATEGIES_PASS}/10 ACCEL + CHOP<=47 + KC/KUMO Veto).\n"
+        f"⏳ Ap tann konfimasyon ({MIN_NEW_VOTES}/{TOTAL_NEW_VOTES} + 0 kontrè + M5 HMA16 + Sweep).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -310,7 +271,7 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, directi
 
 def send_cancelled_pair_alert(symbol, direction):
     return send_telegram_fn(
-        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime."
+        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon 11-enstriksyon pa konfime."
     )
 
 
@@ -325,18 +286,10 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
-        f"📊 Estrateji dakò: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
+        f"📊 Vòt dakò: {signal_data['passed_rules']}/{TOTAL_NEW_VOTES} (0 kontrè)\n"
         f"🧭 {vote_text}\n"
-        f"⚡ HMA9/21: {format_price(signal_data['hma9'])} / {format_price(signal_data['hma21'])}\n"
-        f"📊 VWAP30:  {format_price(signal_data['vwap30'])}\n"
-        f"📉 CCI14:   {signal_data['cci14']:.2f} (prev {signal_data['cci_prev']:.2f})\n"
-        f"🧱 CHOP14:  {signal_data['chop14']:.2f}\n"
-        f"🎈 KC(20,1.5): {format_price(signal_data['kc_lower'])} / {format_price(signal_data['kc_upper'])} (pos {signal_data['kc_pos']:.2f})\n"
-        f"🌀 WR14:    {signal_data['wr14']:.1f} (prev {signal_data['wr_prev']:.1f})\n"
-        f"📐 DON14:   {format_price(signal_data['don_mid'])}\n"
-        f"📶 ACCEL(6,13,5): {signal_data['ppo_vote'] or '-'} | {signal_data['ppo_state']} (H={signal_data['ppo_hist']:.6f})\n"
-        f"☁️ KIJUN26: {format_price(signal_data['kijun26'])} | CHIKOU:{signal_data['chikou_vote'] or '-'}\n"
-        f"🔵 ATR_STOP: {format_price(signal_data['atr_stop'])}\n"
+        f"⚡ HMA16 M1: {format_price(signal_data['hma16'])}\n"
+        f"📈 M5 HMA16: {format_price(signal_data['m5_hma16']) if signal_data['m5_hma16'] is not None else 'N/A'}\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -354,227 +307,61 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# INDICATORS & ACCEL IMPULSE
+# 11 NEW INSTRUCTIONS ENGINE
 # =====================================================
 
-def calculate_ema_series(values, period):
-    if len(values) < period:
-        return []
-    multiplier = 2.0 / (period + 1)
-    ema = sum(values[:period]) / period
-    out = [ema]
-    for price in values[period:]:
-        ema = (price - ema) * multiplier + ema
-        out.append(ema)
-    return out
+def wma(series, period):
+    weights = np.arange(1, period + 1, dtype=float)
+    w_sum = weights.sum()
+    return series.rolling(period).apply(lambda x: np.dot(x, weights) / w_sum, raw=True)
 
 
-def calculate_wma_series(values, period):
-    if len(values) < period:
-        return []
-    weights = list(range(1, period + 1))
-    w_sum = sum(weights)
-    out = []
-    for i in range(period - 1, len(values)):
-        window = values[i - period + 1:i + 1]
-        out.append(sum(v * w for v, w in zip(window, weights)) / w_sum)
-    return out
+def hma(series, period=16):
+    half_len = max(1, int(period / 2))
+    sqrt_len = max(1, int(np.sqrt(period)))
+    raw_hma = 2.0 * wma(series, half_len) - wma(series, period)
+    return wma(raw_hma, sqrt_len)
 
 
-def calculate_hma_series(values, period):
-    half = max(1, period // 2)
-    sqrt_p = max(1, int(round(math.sqrt(period))))
-    wma_half = calculate_wma_series(values, half)
-    wma_full = calculate_wma_series(values, period)
-    if not wma_half or not wma_full:
-        return []
-    offset = len(wma_half) - len(wma_full)
-    diff = [2.0 * wma_half[i + offset] - wma_full[i] for i in range(len(wma_full))]
-    return calculate_wma_series(diff, sqrt_p)
+def compute_true_range(df):
+    high, low, close = df["high"], df["low"], df["close"]
+    return pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs()
+    ], axis=1).max(axis=1)
 
 
-def calculate_vwap(candles, period=30):
-    if len(candles) < period:
+def compute_atr(df, period=14):
+    return compute_true_range(df).rolling(period).mean()
+
+
+def candles_to_df(candles):
+    if not candles:
+        return pd.DataFrame()
+    df = pd.DataFrame(candles)
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in df.columns:
+            df[col] = 1.0 if col == "volume" else 0.0
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    return df
+
+
+def build_m5_df_from_m1(df_m1):
+    if df_m1 is None or len(df_m1) < 30 or "time" not in df_m1.columns:
         return None
-    w = candles[-period:]
-    pv = 0.0
-    vol_sum = 0.0
-    for c in w:
-        typical = (c["high"] + c["low"] + c["close"]) / 3.0
-        vol = max(1e-9, float(c.get("volume", 1.0) or 1.0))
-        pv += typical * vol
-        vol_sum += vol
-    return pv / vol_sum if vol_sum > 0 else None
-
-
-def calculate_cci(candles, period=14):
-    if len(candles) < period + 1:
-        return None, None
-
-    def cci_at(slice_candles):
-        tp_list = [(c["high"] + c["low"] + c["close"]) / 3.0 for c in slice_candles]
-        mean_tp = sum(tp_list) / period
-        mean_dev = sum(abs(tp - mean_tp) for tp in tp_list) / period
-        if mean_dev == 0:
-            return 0.0
-        return (tp_list[-1] - mean_tp) / (0.015 * mean_dev)
-
-    return cci_at(candles[-period - 1:-1]), cci_at(candles[-period:])
-
-
-def calculate_choppiness(candles, period=14):
-    if len(candles) < period + 1:
-        return None
-    w = candles[-(period + 1):]
-    atr_sum = sum(
-        max(
-            w[i]["high"] - w[i]["low"],
-            abs(w[i]["high"] - w[i - 1]["close"]),
-            abs(w[i]["low"] - w[i - 1]["close"]),
-        )
-        for i in range(1, len(w))
+    temp = df_m1.copy()
+    temp["bucket"] = (temp["time"] // M5_TIMEFRAME) * M5_TIMEFRAME
+    grouped = temp.groupby("bucket", as_index=False).agg(
+        time=("bucket", "first"),
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
     )
-    max_hi = max(c["high"] for c in w[1:])
-    min_lo = min(c["low"] for c in w[1:])
-    denom = max_hi - min_lo
-    if denom <= 0 or atr_sum <= 0:
-        return 50.0
-    val = 100.0 * math.log10(atr_sum / denom) / math.log10(period)
-    return max(0.0, min(100.0, val))
-
-
-def calculate_atr_series(candles, period=14):
-    if len(candles) < period + 1:
-        return []
-    trs = [
-        max(
-            candles[i]["high"] - candles[i]["low"],
-            abs(candles[i]["high"] - candles[i - 1]["close"]),
-            abs(candles[i]["low"] - candles[i - 1]["close"]),
-        )
-        for i in range(1, len(candles))
-    ]
-    atr = sum(trs[:period]) / period
-    out = [atr]
-    for tr in trs[period:]:
-        atr = ((atr * (period - 1)) + tr) / period
-        out.append(atr)
-    return out
-
-
-def calculate_keltner_channel(candles, ema_period=20, atr_period=14, mult=1.5):
-    closes = [c["close"] for c in candles]
-    ema_s = calculate_ema_series(closes, ema_period)
-    atr_s = calculate_atr_series(candles, atr_period)
-    if not ema_s or not atr_s:
-        return None
-    mid, atr = ema_s[-1], atr_s[-1]
-    return mid - mult * atr, mid, mid + mult * atr
-
-
-def calculate_williams_r(candles, period=14):
-    if len(candles) < period + 1:
-        return None
-
-    def wr_at(slice_candles):
-        hi = max(c["high"] for c in slice_candles)
-        lo = min(c["low"] for c in slice_candles)
-        denom = hi - lo
-        if denom <= 0:
-            return -50.0
-        return ((hi - slice_candles[-1]["close"]) / denom) * -100.0
-
-    return wr_at(candles[-period - 1:-1]), wr_at(candles[-period:])
-
-
-def calculate_donchian_mid(candles, period=14):
-    if len(candles) < period:
-        return None
-    w = candles[-period:]
-    return (max(c["high"] for c in w) + min(c["low"] for c in w)) / 2.0
-
-
-def calculate_accel_impulse(candles, fast=6, slow=13, signal=5):
-    if len(candles) < slow + signal + 3:
-        return None, 0.0, "NO_DATA"
-
-    closes = [c["close"] for c in candles]
-    ema_fast = calculate_ema_series(closes, fast)
-    ema_slow = calculate_ema_series(closes, slow)
-    if len(ema_slow) < signal + 3:
-        return None, 0.0, "NO_DATA"
-
-    offset = len(ema_fast) - len(ema_slow)
-    ppo_line = [
-        ((ema_fast[i + offset] - ema_slow[i]) / max(abs(ema_slow[i]), 1e-9)) * 100.0
-        for i in range(len(ema_slow))
-    ]
-    sig_line = calculate_ema_series(ppo_line, signal)
-    if len(sig_line) < 3:
-        return None, 0.0, "NO_DATA"
-
-    h_prev2 = ppo_line[-3] - sig_line[-3]
-    h_prev1 = ppo_line[-2] - sig_line[-2]
-    h_curr = ppo_line[-1] - sig_line[-1]
-
-    green_impulse = (
-        h_curr > 0
-        and h_curr > h_prev1 > h_prev2
-        and abs(h_curr) <= max(abs(h_prev1) * MAX_ACCEL_SPIKE_RATIO, 1e-6)
-    )
-    red_impulse = (
-        h_curr < 0
-        and h_curr < h_prev1 < h_prev2
-        and abs(h_curr) <= max(abs(h_prev1) * MAX_ACCEL_SPIKE_RATIO, 1e-6)
-    )
-
-    if green_impulse:
-        state = "ACCEL_GREEN_IMPULSE"
-    elif h_curr > 0 and h_curr > h_prev1:
-        state = "GREEN_SPIKE_OR_EARLY"
-    elif h_curr > 0:
-        state = "GREEN_FADE"
-    elif red_impulse:
-        state = "ACCEL_RED_IMPULSE"
-    elif h_curr < 0 and h_curr < h_prev1:
-        state = "RED_SPIKE_OR_EARLY"
-    elif h_curr < 0:
-        state = "RED_FADE"
-    else:
-        state = "FLAT"
-
-    if ppo_line[-1] > sig_line[-1] and green_impulse:
-        return "CALL", h_curr, state
-    if ppo_line[-1] < sig_line[-1] and red_impulse:
-        return "PUT", h_curr, state
-    return None, h_curr, state
-
-
-def calculate_kijun_chikou(candles, kijun_period=26, shift=26):
-    if len(candles) < max(kijun_period, shift + 1):
-        return None, None, None
-    w = candles[-kijun_period:]
-    kijun = (max(c["high"] for c in w) + min(c["low"] for c in w)) / 2.0
-    curr_close = candles[-1]["close"]
-    past_close = candles[-1 - shift]["close"]
-    if curr_close > kijun and curr_close > past_close:
-        return "CALL", kijun, "CALL"
-    if curr_close < kijun and curr_close < past_close:
-        return "PUT", kijun, "PUT"
-    return None, kijun, None
-
-
-def calculate_atr_trailing_stop(candles, period=10, mult=2.0):
-    atr_s = calculate_atr_series(candles, period)
-    if not atr_s or len(candles) < period + 2:
-        return None, None
-    closes = [c["close"] for c in candles]
-    atr = atr_s[-1]
-    if closes[-1] > closes[-2]:
-        return "CALL", closes[-1] - mult * atr
-    if closes[-1] < closes[-2]:
-        return "PUT", closes[-1] + mult * atr
-    return None, closes[-1]
+    return grouped if len(grouped) >= 20 else None
 
 
 def is_whipsaw_flip(candles, lookback=4):
@@ -598,11 +385,192 @@ def has_exhaustion_wick(candle, direction, ratio=1.6):
     return False
 
 
-# =====================================================
-# MAIN SIGNAL EVALUATION (8/10 + HARD GATES + VETO)
-# =====================================================
+def check_11_new_instructions(df_m1, df_m5=None):
+    """
+    10 Nouvo Endikatè/Price Action (8/10 obligatwa, 0 vòt kontrè)
+    + 11yèm Enstriksyon: Konfimasyon M5 (HMA 16) + Liquidity Sweep
+    """
+    if len(df_m1) < 50:
+        return None, "insufficient_candles", {}, None
 
-def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
+    close = df_m1["close"]
+    high = df_m1["high"]
+    low = df_m1["low"]
+    open_p = df_m1["open"]
+    vol = (
+        df_m1["volume"]
+        if "volume" in df_m1.columns and df_m1["volume"].sum() > 0
+        else pd.Series(1.0, index=df_m1.index)
+    )
+
+    price = float(close.iloc[-1])
+    votes = {}
+
+    # 1. KELTNER CHANNELS (EMA 20, ATR 10, Mult 1.5)
+    kc_mid = close.ewm(span=20, adjust=False).mean().iloc[-1]
+    kc_atr = compute_atr(df_m1, 10).iloc[-1]
+    if pd.notna(kc_mid) and pd.notna(kc_atr):
+        if kc_mid < price < (kc_mid + 1.5 * kc_atr):
+            votes["1_KELTNER"] = "CALL"
+        elif (kc_mid - 1.5 * kc_atr) < price < kc_mid:
+            votes["1_KELTNER"] = "PUT"
+        else:
+            votes["1_KELTNER"] = None
+    else:
+        votes["1_KELTNER"] = None
+
+    # 2. AWESOME OSCILLATOR (AO 5, 34)
+    mp = (high + low) / 2.0
+    ao = mp.rolling(5).mean() - mp.rolling(34).mean()
+    if pd.notna(ao.iloc[-1]) and pd.notna(ao.iloc[-2]):
+        if ao.iloc[-1] > 0 and ao.iloc[-1] > ao.iloc[-2]:
+            votes["2_AO"] = "CALL"
+        elif ao.iloc[-1] < 0 and ao.iloc[-1] < ao.iloc[-2]:
+            votes["2_AO"] = "PUT"
+        else:
+            votes["2_AO"] = None
+    else:
+        votes["2_AO"] = None
+
+    # 3. CHAIKIN MONEY FLOW (CMF 20)
+    mf_mult = ((close - low) - (high - close)) / ((high - low) + 1e-9)
+    cmf = (mf_mult * vol).rolling(20).sum() / (vol.rolling(20).sum() + 1e-9)
+    if pd.notna(cmf.iloc[-1]):
+        if cmf.iloc[-1] > 0.05:
+            votes["3_CMF"] = "CALL"
+        elif cmf.iloc[-1] < -0.05:
+            votes["3_CMF"] = "PUT"
+        else:
+            votes["3_CMF"] = None
+    else:
+        votes["3_CMF"] = None
+
+    # 4. AROON INDICATOR (Period 14)
+    aroon_up = high.rolling(15).apply(lambda x: float(np.argmax(x)) / 14.0 * 100.0, raw=True).iloc[-1]
+    aroon_down = low.rolling(15).apply(lambda x: float(np.argmin(x)) / 14.0 * 100.0, raw=True).iloc[-1]
+    if pd.notna(aroon_up) and pd.notna(aroon_down):
+        if aroon_up > 70 and aroon_down < 30:
+            votes["4_AROON"] = "CALL"
+        elif aroon_down > 70 and aroon_up < 30:
+            votes["4_AROON"] = "PUT"
+        else:
+            votes["4_AROON"] = None
+    else:
+        votes["4_AROON"] = None
+
+    # 5. VORTEX INDICATOR (VI 14)
+    vm_plus = (high - low.shift(1)).abs().rolling(14).sum()
+    vm_minus = (low - high.shift(1)).abs().rolling(14).sum()
+    tr_sum = compute_true_range(df_m1).rolling(14).sum() + 1e-9
+    vi_plus = (vm_plus / tr_sum).iloc[-1]
+    vi_minus = (vm_minus / tr_sum).iloc[-1]
+    if pd.notna(vi_plus) and pd.notna(vi_minus):
+        if vi_plus > vi_minus and vi_plus > 1.0:
+            votes["5_VORTEX"] = "CALL"
+        elif vi_minus > vi_plus and vi_minus > 1.0:
+            votes["5_VORTEX"] = "PUT"
+        else:
+            votes["5_VORTEX"] = None
+    else:
+        votes["5_VORTEX"] = None
+
+    # 6. HULL MOVING AVERAGE (HMA 16 - Zero-Lag)
+    hma_series = hma(close, 16)
+    hma16_val = float(hma_series.iloc[-1]) if pd.notna(hma_series.iloc[-1]) else None
+    if hma16_val is not None and pd.notna(hma_series.iloc[-2]):
+        if price > hma16_val and hma16_val > hma_series.iloc[-2]:
+            votes["6_HMA16"] = "CALL"
+        elif price < hma16_val and hma16_val < hma_series.iloc[-2]:
+            votes["6_HMA16"] = "PUT"
+        else:
+            votes["6_HMA16"] = None
+    else:
+        votes["6_HMA16"] = None
+
+    # 7. ELDER-RAY INDEX (Bull/Bear Power 13)
+    ema13 = close.ewm(span=13, adjust=False).mean()
+    bull_series = high - ema13
+    bear_series = low - ema13
+    if pd.notna(bull_series.iloc[-1]) and pd.notna(bull_series.iloc[-2]) and pd.notna(bear_series.iloc[-1]) and pd.notna(bear_series.iloc[-2]):
+        if bull_series.iloc[-1] > 0 and bull_series.iloc[-1] > bull_series.iloc[-2]:
+            votes["7_ELDER"] = "CALL"
+        elif bear_series.iloc[-1] < 0 and bear_series.iloc[-1] < bear_series.iloc[-2]:
+            votes["7_ELDER"] = "PUT"
+        else:
+            votes["7_ELDER"] = None
+    else:
+        votes["7_ELDER"] = None
+
+    # 8. DETRENDED PRICE OSCILLATOR (DPO 14)
+    shift_dpo = int(14 / 2) + 1
+    dpo_ref = close.rolling(14).mean().shift(shift_dpo).iloc[-1]
+    if pd.notna(dpo_ref):
+        dpo = price - dpo_ref
+        if dpo > 0:
+            votes["8_DPO"] = "CALL"
+        elif dpo < 0:
+            votes["8_DPO"] = "PUT"
+        else:
+            votes["8_DPO"] = None
+    else:
+        votes["8_DPO"] = None
+
+    # 9. FAIR VALUE GAP (FVG - Dezekilib 3 Bouji)
+    c1_high, c1_low = high.iloc[-4], low.iloc[-4]
+    c3_high, c3_low = high.iloc[-2], low.iloc[-2]
+    if c3_low > c1_high:
+        votes["9_FVG"] = "CALL"
+    elif c3_high < c1_low:
+        votes["9_FVG"] = "PUT"
+    else:
+        votes["9_FVG"] = None
+
+    # 10. STRONG BODY / ENGULFING FILTER (Kò >= 60% bouji a)
+    c_last = df_m1.iloc[-2]
+    full_range = (c_last["high"] - c_last["low"]) + 1e-9
+    body = abs(c_last["close"] - c_last["open"])
+    if c_last["close"] > c_last["open"] and (body / full_range) >= 0.60:
+        votes["10_BODY"] = "CALL"
+    elif c_last["close"] < c_last["open"] and (body / full_range) >= 0.60:
+        votes["10_BODY"] = "PUT"
+    else:
+        votes["10_BODY"] = None
+
+    # --- KONTE VÒT YO (EGZIJE >= 8/10 AK 0 VÒT KONTRÈ) ---
+    call_count = sum(1 for v in votes.values() if v == "CALL")
+    put_count = sum(1 for v in votes.values() if v == "PUT")
+
+    direction = None
+    if call_count >= MIN_NEW_VOTES and put_count == 0:
+        direction = "CALL"
+    elif put_count >= MIN_NEW_VOTES and call_count == 0:
+        direction = "PUT"
+    else:
+        return None, f"VOTES_NOT_READY ({call_count}C/{put_count}P)", votes, hma16_val
+
+    # --- 11yèm ENSTRIKSYON OBLIGATWA: KONFIMASYON M5 (HMA 16) + LIQUIDITY SWEEP ---
+    m5_hma_val = None
+    if df_m5 is not None and len(df_m5) >= 20:
+        m5_hma_series = hma(df_m5["close"], 16)
+        m5_hma_val = float(m5_hma_series.iloc[-1]) if pd.notna(m5_hma_series.iloc[-1]) else None
+        m5_price = float(df_m5["close"].iloc[-1])
+        if m5_hma_val is not None:
+            if direction == "CALL" and m5_price <= m5_hma_val:
+                return None, "VETO_M5_HMA_AGAINST_CALL", votes, hma16_val
+            if direction == "PUT" and m5_price >= m5_hma_val:
+                return None, "VETO_M5_HMA_AGAINST_PUT", votes, hma16_val
+
+    recent_10_high = high.iloc[-12:-2].max()
+    recent_10_low = low.iloc[-12:-2].min()
+    if direction == "CALL" and price >= recent_10_high and c_last["close"] <= recent_10_high:
+        return None, "VETO_FAILED_HIGH_SWEEP", votes, hma16_val
+    if direction == "PUT" and price <= recent_10_low and c_last["close"] >= recent_10_low:
+        return None, "VETO_FAILED_LOW_SWEEP", votes, hma16_val
+
+    return direction, f"VALID_{direction} ({max(call_count, put_count)}/{TOTAL_NEW_VOTES} + M5_CONFIRMED)", votes, m5_hma_val
+
+
+def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1, m5_candles=None):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
 
@@ -611,123 +579,27 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         if not allowed:
             return None, reason
 
-    closes = [c["close"] for c in candles]
-    hma9_s = calculate_hma_series(closes, HMA_FAST_PERIOD)
-    hma21_s = calculate_hma_series(closes, HMA_SLOW_PERIOD)
-    vwap30 = calculate_vwap(candles, VWAP_PERIOD)
-    cci_prev, cci_curr = calculate_cci(candles, CCI_PERIOD)
-    chop14 = calculate_choppiness(candles, CHOP_PERIOD)
-    kc = calculate_keltner_channel(candles, KC_EMA_PERIOD, KC_ATR_PERIOD, KC_MULT)
-    wr = calculate_williams_r(candles, WR_PERIOD)
-    don_mid = calculate_donchian_mid(candles, DON_PERIOD)
-    accel_vote, accel_hist, accel_state = calculate_accel_impulse(candles, PPO_FAST, PPO_SLOW, PPO_SIGNAL)
-    kumo_vote, kijun26, chikou_vote = calculate_kijun_chikou(candles, KIJUN_PERIOD, CHIKOU_SHIFT)
-    atr_vote, atr_stop = calculate_atr_trailing_stop(candles, ATR_STOP_PERIOD, ATR_STOP_MULT)
+    df_m1 = candles_to_df(candles)
+    df_m5 = candles_to_df(m5_candles) if m5_candles else build_m5_df_from_m1(df_m1)
 
-    if (
-        not hma9_s or not hma21_s or vwap30 is None or cci_prev is None
-        or cci_curr is None or chop14 is None or kc is None or wr is None
-        or don_mid is None or kijun26 is None or atr_stop is None
-    ):
-        return None, "missing_indicator"
+    direction, diag, votes, m5_hma_val = check_11_new_instructions(df_m1, df_m5)
+    if not direction:
+        return None, diag
 
-    # Hard Gate 1: choppy market blocked completely
-    if chop14 > CHOP_MAX:
-        return None, f"CHOP_GATE_BLOCKED | CHOP={chop14:.2f} > {CHOP_MAX}"
-
-    hma9, hma21 = hma9_s[-1], hma21_s[-1]
-    kc_lower, kc_mid, kc_upper = kc
-    kc_range = max(kc_upper - kc_lower, 1e-9)
-    prev_wr, curr_wr = wr
     last = candles[-1]
-    kc_pos = (last["close"] - kc_lower) / kc_range
-    is_green = last["close"] > last["open"]
-    is_red = last["close"] < last["open"]
-
-    def vote_rule(call_ok, put_ok):
-        if call_ok and not put_ok:
-            return "CALL"
-        if put_ok and not call_ok:
-            return "PUT"
-        return None
-
-    hma_call = (hma9 > hma21) and (last["low"] <= hma9 * (1.0 + HMA_BOUNCE_TOLERANCE)) and (last["close"] >= hma9 * (1.0 - HMA_BOUNCE_TOLERANCE))
-    hma_put = (hma9 < hma21) and (last["high"] >= hma9 * (1.0 - HMA_BOUNCE_TOLERANCE)) and (last["close"] <= hma9 * (1.0 + HMA_BOUNCE_TOLERANCE))
-
-    vwap_call = (last["close"] > vwap30) and (last["low"] <= vwap30 * (1.0 + VWAP_BOUNCE_TOLERANCE)) and is_green
-    vwap_put = (last["close"] < vwap30) and (last["high"] >= vwap30 * (1.0 - VWAP_BOUNCE_TOLERANCE)) and is_red
-
-    cci_call = (cci_curr > 0.0) and (cci_curr > cci_prev) and (cci_curr < CCI_MIN_ABS_GUARD)
-    cci_put = (cci_curr < 0.0) and (cci_curr < cci_prev) and (cci_curr > -CCI_MIN_ABS_GUARD)
-
-    chop_call = hma9 > hma21
-    chop_put = hma9 < hma21
-
-    kc_call = (kc_lower <= last["close"] <= kc_mid) and (last["low"] <= kc_lower * (1.0 + KC_TOUCH_TOLERANCE)) and is_green
-    kc_put = (kc_mid <= last["close"] <= kc_upper) and (last["high"] >= kc_upper * (1.0 - KC_TOUCH_TOLERANCE)) and is_red
-
-    wr_call = (curr_wr > prev_wr) and (curr_wr >= -80.0) and (curr_wr <= WR_CALL_MAX_EXTREME)
-    wr_put = (curr_wr < prev_wr) and (curr_wr <= -20.0) and (curr_wr >= WR_PUT_MIN_EXTREME)
-
-    don_call = last["close"] > don_mid
-    don_put = last["close"] < don_mid
-
-    votes = {
-        "HMA": vote_rule(hma_call, hma_put),
-        "VWAP": vote_rule(vwap_call, vwap_put),
-        "CCI": vote_rule(cci_call, cci_put),
-        "CHOP": vote_rule(chop_call, chop_put),
-        "KC": vote_rule(kc_call, kc_put),
-        "WR14": vote_rule(wr_call, wr_put),
-        "DON": vote_rule(don_call, don_put),
-        "ACCEL": accel_vote,
-        "KUMO": kumo_vote,
-        "ATR": atr_vote,
-    }
-
-    call_votes = sum(v == "CALL" for v in votes.values())
-    put_votes = sum(v == "PUT" for v in votes.values())
-
-    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
-        direction = "CALL"
-        passed = call_votes
-        if REQUIRE_ACCEL_IMPULSE and accel_state != "ACCEL_GREEN_IMPULSE":
-            return None, f"ACCEL_TRAP_CALL | state={accel_state}"
-        if last["close"] < kc_lower:
-            return None, "KC_BREAK_CALL_BLOCKED"
-        if kc_pos > KC_CALL_MAX_POS:
-            return None, f"KC_TOP_EXHAUSTION_CALL | pos={kc_pos:.2f}"
-        if kumo_vote == "PUT":
-            return None, "KUMO_CONFLICT_CALL"
-    elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
-        direction = "PUT"
-        passed = put_votes
-        if REQUIRE_ACCEL_IMPULSE and accel_state != "ACCEL_RED_IMPULSE":
-            return None, f"ACCEL_TRAP_PUT | state={accel_state}"
-        if last["close"] > kc_upper:
-            return None, "KC_BREAK_PUT_BLOCKED"
-        if kc_pos < KC_PUT_MIN_POS:
-            return None, f"KC_BOTTOM_EXHAUSTION_PUT | pos={kc_pos:.2f}"
-        if kumo_vote == "CALL":
-            return None, "KUMO_CONFLICT_PUT"
-    else:
-        return None, f"NO_SETUP | CALL={call_votes} PUT={put_votes} | CHOP={chop14:.1f}"
-
     if is_whipsaw_flip(candles, lookback=WHIPSAW_LOOKBACK):
         return None, f"WHIPSAW_FLIP_BLOCKED_{direction}"
     if has_exhaustion_wick(last, direction, ratio=EXHAUSTION_WICK_RATIO):
         return None, f"EXHAUSTION_WICK_BLOCKED_{direction}"
 
-    chase_dist = abs(last["close"] - hma9) / max(abs(hma9), 1e-9)
-    if chase_dist > MAX_CHASE_DIST:
-        return None, f"CHASE_TRAP_{direction} | dist={chase_dist:.5f}"
+    passed = sum(1 for v in votes.values() if v == direction)
+    hma16_series = hma(df_m1["close"], 16)
+    hma16_val = float(hma16_series.iloc[-1]) if pd.notna(hma16_series.iloc[-1]) else last["close"]
 
-    spread = abs(hma9 - hma21) / max(abs(hma21), 1e-9)
-    ratio_score = (passed / float(TOTAL_STRATEGIES)) * 24.0
-    chop_score = max(0.0, (CHOP_MAX - chop14) / CHOP_MAX) * 10.0
-    spread_score = min(10.0, (spread / 0.003) * 10.0)
+    ratio_score = (passed / float(TOTAL_NEW_VOTES)) * 30.0
+    m5_bonus = 8.0 if m5_hma_val is not None else 0.0
     confirm_bonus = 6.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
-    prob_int = int(max(65, min(95, round(48.0 + ratio_score + chop_score + spread_score + confirm_bonus))))
+    prob_int = int(max(70, min(95, round(52.0 + ratio_score + m5_bonus + confirm_bonus))))
 
     grade = "GOOD SIGNAL (A+)" if prob_int >= 85 else ("GOOD SIGNAL (A)" if prob_int >= 78 else "MODERATE (B)")
 
@@ -736,43 +608,33 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "win_prob": prob_int,
         "signal_grade": grade,
         "passed_rules": passed,
-        "total_rules": TOTAL_STRATEGIES,
+        "total_rules": TOTAL_NEW_VOTES,
         "votes": votes,
         "ref_quote": last["close"],
         "candle_time": last["time"],
-        "hma9": hma9,
-        "hma21": hma21,
-        "vwap30": vwap30,
-        "cci14": cci_curr,
-        "cci_prev": cci_prev,
-        "chop14": chop14,
-        "kc_lower": kc_lower,
-        "kc_upper": kc_upper,
-        "kc_pos": kc_pos,
-        "wr14": curr_wr,
-        "wr_prev": prev_wr,
-        "don_mid": don_mid,
-        "ppo_vote": accel_vote,
-        "ppo_hist": accel_hist,
-        "ppo_state": accel_state,
-        "kijun26": kijun26,
-        "chikou_vote": chikou_vote,
-        "atr_stop": atr_stop,
-    }, f"VALID_{direction} | win={prob_int}% | CHOP={chop14:.1f} | KC_POS={kc_pos:.2f} | {accel_state}"
+        "hma16": hma16_val,
+        "m5_hma16": m5_hma_val,
+    }, f"{diag} | win={prob_int}%"
 
 
 # =====================================================
 # SETUP QUALITY, API & STREAM
 # =====================================================
 
-def score_setup_quality(candles):
+def score_setup_quality(candles, m5_candles=None):
     if len(candles) < MIN_CANDLES:
         return 0.0
-    signal, _ = evaluate_candles_pullback(candles)
+    signal, _ = evaluate_candles_pullback(candles, m5_candles=m5_candles)
     if signal:
         return 100.0
-    chop14 = calculate_choppiness(candles, CHOP_PERIOD)
-    return 40.0 if (chop14 is not None and chop14 <= CHOP_MAX) else 0.0
+    df_m1 = candles_to_df(candles)
+    df_m5 = candles_to_df(m5_candles) if m5_candles else build_m5_df_from_m1(df_m1)
+    _, _, votes, _ = check_11_new_instructions(df_m1, df_m5)
+    max_side = max(
+        sum(1 for v in votes.values() if v == "CALL"),
+        sum(1 for v in votes.values() if v == "PUT"),
+    )
+    return round((max_side / float(TOTAL_NEW_VOTES)) * 80.0, 2)
 
 
 def get_eligible_symbols():
@@ -807,10 +669,10 @@ def get_live_payout(symbol):
     return None
 
 
-def get_candles(symbol):
+def get_candles(symbol, tf=TIMEFRAME, limit=CANDLE_LIMIT, min_required=MIN_CANDLES):
     if is_symbol_503_blocked(symbol):
         return []
-    data = api_get("/v1/candles", params={"venue": VENUE, "symbol": symbol, "tf": TIMEFRAME, "limit": CANDLE_LIMIT})
+    data = api_get("/v1/candles", params={"venue": VENUE, "symbol": symbol, "tf": tf, "limit": limit})
     parsed = []
     for c in data.get("candles", []):
         try:
@@ -825,36 +687,47 @@ def get_candles(symbol):
         except (KeyError, TypeError, ValueError):
             continue
     parsed.sort(key=lambda x: x["time"])
-    return parsed[-CANDLE_LIMIT:] if len(parsed) >= MIN_CANDLES else []
+    return parsed[-limit:] if len(parsed) >= min_required else []
+
+
+def get_m5_candles(symbol):
+    try:
+        return get_candles(symbol, tf=M5_TIMEFRAME, limit=M5_CANDLE_LIMIT, min_required=20)
+    except Exception:
+        return []
 
 
 def download_all_histories(eligible):
-    histories, ranked = {}, []
+    histories, m5_histories, ranked = {}, {}, []
     clean_eligible = [item for item in eligible if is_clean_pair(item["symbol"])]
     log(f"Scanning {len(clean_eligible)} OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
 
     def fetch(item):
-        candles = get_candles(item["symbol"])
+        sym = item["symbol"]
+        candles = get_candles(sym)
+        m5_candles = get_m5_candles(sym) if candles else []
         enriched = dict(item)
-        enriched["setup_score"] = score_setup_quality(candles) if candles else 0.0
-        return enriched, candles
+        enriched["setup_score"] = score_setup_quality(candles, m5_candles) if candles else 0.0
+        return enriched, candles, m5_candles
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {pool.submit(fetch, item): item for item in clean_eligible}
         for future in as_completed(futures):
             try:
-                item, candles = future.result()
+                item, candles, m5_candles = future.result()
                 if candles:
                     histories[item["symbol"]] = candles
+                    if m5_candles:
+                        m5_histories[item["symbol"]] = m5_candles
                     ranked.append(item)
             except Exception as exc:
                 log(f"History error {futures[future]['symbol']}: {exc}")
 
     ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
-    return histories, ranked
+    return histories, m5_histories, ranked
 
 
-def refresh_ranked_pairs(eligible, histories):
+def refresh_ranked_pairs(eligible, histories, m5_histories):
     ranked = []
     for item in eligible:
         sym = item["symbol"]
@@ -864,8 +737,11 @@ def refresh_ranked_pairs(eligible, histories):
             candles = get_candles(sym)
             if candles:
                 histories[sym] = candles
+                m5_candles = get_m5_candles(sym)
+                if m5_candles:
+                    m5_histories[sym] = m5_candles
                 row = dict(item)
-                row["setup_score"] = score_setup_quality(candles)
+                row["setup_score"] = score_setup_quality(candles, m5_candles)
                 ranked.append(row)
         except Exception as exc:
             log(f"Refresh error {sym}: {exc}")
@@ -889,7 +765,7 @@ def finalize_pending_trade(pending, last_prices):
     handle_trade_result(sym, pending["payout"], is_win, entry, exit_price)
 
 
-def run_live_stream(monitored, histories, current_bars, deadline):
+def run_live_stream(monitored, histories, m5_histories, current_bars, deadline):
     symbols = [x["symbol"] for x in monitored if is_clean_pair(x["symbol"])]
     if not symbols:
         return "rescan"
@@ -994,7 +870,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
                 if locked_order and locked_order["symbol"] == symbol and locked_order["bar_time"] == closed_bar["time"]:
                     hits = confirm_hits.get((symbol, closed_bar["time"], locked_order["direction"]), 0)
-                    signal, diag = evaluate_candles_pullback(histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]), confirm_hits=hits)
+                    signal, diag = evaluate_candles_pullback(
+                        histories[symbol], symbol, compute_entry_timestamp(closed_bar["time"]),
+                        confirm_hits=hits, m5_candles=m5_histories.get(symbol)
+                    )
                     if signal and signal["direction"] == locked_order["direction"] and hits >= MIN_CONFIRM_HITS:
                         if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
                             active_trade["entry_price"] = price
@@ -1010,7 +889,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if locked_order is None and PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX and now - staged_at.get(symbol, 0) >= 2:
                 staged_at[symbol] = now
                 window = build_live_window(symbol, histories, current)
-                signal, diag = evaluate_candles_pullback(window, symbol, compute_entry_timestamp(current["time"]), confirm_hits=1)
+                signal, diag = evaluate_candles_pullback(
+                    window, symbol, compute_entry_timestamp(current["time"]),
+                    confirm_hits=1, m5_candles=m5_histories.get(symbol)
+                )
                 log(f"{symbol} ({int(seconds_left)}s): {diag}")
                 if signal:
                     entry_str = datetime.fromtimestamp(compute_entry_timestamp(current["time"]), tz=USER_TZ).strftime("%I:%M:%S %p")
@@ -1022,7 +904,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 key = (symbol, current["time"], locked_order["direction"] if locked_order else "")
                 next_hits = confirm_hits.get(key, 0) + 1
                 window = build_live_window(symbol, histories, current)
-                signal, diag = evaluate_candles_pullback(window, symbol, compute_entry_timestamp(current["time"]), confirm_hits=next_hits)
+                signal, diag = evaluate_candles_pullback(
+                    window, symbol, compute_entry_timestamp(current["time"]),
+                    confirm_hits=next_hits, m5_candles=m5_histories.get(symbol)
+                )
                 if signal:
                     if locked_order and locked_order["symbol"] == symbol and signal["direction"] != locked_order["direction"]:
                         send_cancelled_pair_alert(symbol, locked_order["direction"])
@@ -1057,7 +942,7 @@ def fetch_eligible_with_retry(deadline):
 
 def main():
     global last_scan_time
-    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | expiry 60s | {MIN_NEW_VOTES}/{TOTAL_NEW_VOTES} (0 contra) | min payout {MIN_PAYOUT:.0f}%")
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials")
         sys.exit(1)
@@ -1065,18 +950,18 @@ def main():
     eligible = fetch_eligible_with_retry(deadline)
     if not eligible:
         sys.exit(0)
-    histories, ranked = download_all_histories(eligible)
+    histories, m5_histories, ranked = download_all_histories(eligible)
     if not ranked:
         sys.exit(0)
     active_limit = min(MAX_STREAM_PAIRS, len(ranked))
     current_bars, reconnects, last_scan_time = {}, 0, time.time()
     while datetime.now(USER_TZ).timestamp() < deadline:
         try:
-            status = run_live_stream(ranked[:active_limit], histories, current_bars, deadline)
+            status = run_live_stream(ranked[:active_limit], histories, m5_histories, current_bars, deadline)
             if status == "stop":
                 break
             if status == "rescan":
-                refreshed = refresh_ranked_pairs(eligible, histories)
+                refreshed = refresh_ranked_pairs(eligible, histories, m5_histories)
                 if refreshed:
                     ranked = refreshed
                     active_limit = min(MAX_STREAM_PAIRS, len(ranked))
