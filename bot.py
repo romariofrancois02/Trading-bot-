@@ -35,7 +35,7 @@ MIN_CANDLES = 85
 
 # Voting rules (balanced so it still emits signals, without fake 10/0)
 TOTAL_STRATEGIES = 9
-MIN_STRATEGIES_PASS = 7
+MIN_STRATEGIES_PASS = 8
 MAX_OPPOSING_VOTES = 1
 REQUIRE_KELTNER = True
 
