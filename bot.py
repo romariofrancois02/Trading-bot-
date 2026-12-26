@@ -10,14 +10,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (7/0, 8/0, 9/0, 10/0) + MANDATORY KELTNER
+# ROMARIO PRO — 10 INDICATORS (7/0) + MANDATORY KELTNER + CLOSED-BAR CONFIRM
 # EMA9/21 + POC30 + RSI14 + ADX14 + ELDER13 + STOCH + ST + MACD + ICHIMOKU + PSAR
-# Gate obligatwa: KELTNER (20, 1.5)
+# Gate obligatwa: KELTNER (20, 1.5) + Anti-Exhaustion filter
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 7-0/8-0/9-0 (KELTNER+ELDER)"
+VERSION = "ROMARIO PRO 7-0 CLOSED-BAR (KELTNER+ANTI-SPIKE)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -40,6 +40,10 @@ TOTAL_STRATEGIES = 10
 MIN_STRATEGIES_PASS = 7
 MAX_OPPOSING_VOTES = 0
 REQUIRE_KELTNER = True
+
+# Anti-spike / anti-exhaustion filters (M1 OTC)
+MAX_EXTENSION_FROM_KELTNER_MID_ATR = 2.15
+MAX_CANDLE_BODY_ATR = 2.40
 
 # =====================================================
 # INDICATOR PARAMETERS (M1)
@@ -110,10 +114,6 @@ SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
 
 PRE_ALERT_MAX = 20.0
 PRE_ALERT_MIN = 10.0
-
-CONFIRM_WINDOW_MAX = 3.0
-CONFIRM_WINDOW_MIN = 2.0
-MIN_CONFIRM_HITS = 2
 
 # =====================================================
 # PAIR FILTERING — TOUT MACHE YO
@@ -186,7 +186,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of0/4.3",
+            "User-Agent": "RomarioPro-ClosedBar-7of0/5.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -372,7 +372,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon ({MIN_STRATEGIES_PASS}/0 + KELTNER obligatwa).\n"
+        f"⏳ Ap tann fèmti bouji M1 pou konfimasyon final ({MIN_STRATEGIES_PASS}/0 + KELTNER).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -380,7 +380,7 @@ def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, directi
 
 def send_cancelled_pair_alert(symbol, direction):
     return send_telegram_fn(
-        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime."
+        f"❌ ANILE: {format_display_pair(symbol)} ({direction}) — kondisyon yo pa konfime sou fèmti."
     )
 
 
@@ -395,7 +395,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
-        f"📊 Vòt: {signal_data['passed_rules']}/{signal_data['opposing_rules']} (0 kont)\n"
+        f"📊 Vòt: {signal_data['passed_rules']}/{signal_data['opposing_rules']} (0 kont, bouji fèmen)\n"
         f"🧭 {vote_text}\n"
         f"🔒 KELTNER(gate): {signal_data['keltner_vote'] or '-'} ({format_price(signal_data['keltner_lower'])} / {format_price(signal_data['keltner_upper'])})\n"
         f"⚡ EMA9:   {format_price(signal_data['ema9'])}\n"
@@ -466,7 +466,7 @@ def calculate_atr_last(candles, period=14):
     atr = sum(trs[:period]) / period
     for tr in trs[period:]:
         atr = ((atr * (period - 1)) + tr) / period
-    return atr
+    return atr if atr > 0 else None
 
 
 def calculate_keltner_channel(candles, ema_period=20, atr_period=14, mult=1.5):
@@ -481,14 +481,14 @@ def calculate_keltner_channel(candles, ema_period=20, atr_period=14, mult=1.5):
     lower = mid - (mult * atr)
     last_close = candles[-1]["close"]
 
-    if last_close > mid and last_close <= upper * 1.002:
+    if last_close > mid and last_close <= upper * 1.0015:
         vote = "CALL"
-    elif last_close < mid and last_close >= lower * 0.998:
+    elif last_close < mid and last_close >= lower * 0.9985:
         vote = "PUT"
     else:
         vote = None
 
-    return vote, lower, mid, upper
+    return vote, lower, mid, upper, atr
 
 
 def calculate_elder_ray(candles, ema_period=13):
@@ -865,7 +865,7 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (7/0, 8/0, 9/0, 10/0 + KELTNER OBLIGATWA)
+# MAIN SIGNAL EVALUATION (7/0 + KELTNER + ANTI-SPIKE)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -904,7 +904,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     ):
         return None, "missing_indicator"
 
-    keltner_vote, keltner_lower, keltner_mid, keltner_upper = keltner
+    keltner_vote, keltner_lower, keltner_mid, keltner_upper, atr = keltner
     ema9 = ema9_series[-1]
     ema21 = ema21_series[-1]
     rsi_prev = rsi_series[-2]
@@ -968,11 +968,17 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     if REQUIRE_KELTNER and keltner_vote != direction:
         return None, f"KELTNER_BLOCKED | need={direction} got={keltner_vote or '-'} | votes={passed}/{opposing}"
 
+    # Anti-spike / anti-exhaustion gate
+    ext_atr = abs(last["close"] - keltner_mid) / atr
+    body_atr = abs(last["close"] - last["open"]) / atr
+    if ext_atr > MAX_EXTENSION_FROM_KELTNER_MID_ATR or body_atr > MAX_CANDLE_BODY_ATR:
+        return None, f"EXHAUSTION_BLOCKED | ext={ext_atr:.2f}ATR body={body_atr:.2f}ATR | {direction}"
+
     spread = abs(ema9 - ema21) / max(abs(ema21), 1e-9)
     ratio_score = (passed / float(TOTAL_STRATEGIES)) * 22.0
     adx_center_score = max(0.0, 1.0 - (abs(adx - 32.0) / 14.0)) * 10.0
     spread_score = min(10.0, (spread / 0.003) * 10.0)
-    confirm_bonus = 5.0 if confirm_hits >= MIN_CONFIRM_HITS else 0.0
+    confirm_bonus = 5.0 if confirm_hits >= 1 else 0.0
     prob_int = int(max(60, min(95, round(50.0 + ratio_score + adx_center_score + spread_score + confirm_bonus))))
 
     if prob_int >= 85:
@@ -1247,11 +1253,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     signals_sent = 0
     locked_order = None
     staged_at = {}
-    confirm_hits = {}
     active_trade = None
     event_name = ""
 
-    def emit_final_signal(sym, bar_time, quote, sec_left, signal_data):
+    def emit_final_signal(sym, bar_time, quote, signal_data):
         nonlocal signals_sent, active_trade, locked_order
 
         live_payout = get_live_payout(sym)
@@ -1286,11 +1291,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             "direction": signal_data["direction"],
             "entry_time": entry_ts,
             "expiry_time": entry_ts + EXPIRATION,
-            "entry_price": None,
+            "entry_price": quote,
             "last_price": quote,
         }
         locked_order = None
-        confirm_hits.clear()
 
         log(
             f"{sym}: FINAL {signal_data['direction']} payout={payout:.0f}% win={signal_data['win_prob']}% "
@@ -1363,9 +1367,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if active_trade:
                 if symbol == active_trade["symbol"]:
                     active_trade["last_price"] = price
-                    if active_trade["entry_price"] is None and feed_time >= active_trade["entry_time"]:
-                        active_trade["entry_price"] = price
-                        log(f"{symbol}: entry quote {format_price(price)}")
                     if feed_time >= active_trade["expiry_time"]:
                         finalize_pending_trade(active_trade, last_prices)
                         return "stop"
@@ -1404,23 +1405,18 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 histories.setdefault(symbol, []).append(closed_bar)
                 histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
 
-                if (
-                    locked_order
-                    and locked_order["symbol"] == symbol
-                    and locked_order["bar_time"] == closed_bar["time"]
-                ):
-                    hits = confirm_hits.get((symbol, closed_bar["time"], locked_order["direction"]), 0)
+                # Final confirmation strictly on closed candle
+                if locked_order and locked_order["symbol"] == symbol and locked_order["bar_time"] == closed_bar["time"]:
                     signal, diag = evaluate_candles_pullback(
                         histories[symbol],
                         symbol,
                         compute_entry_timestamp(closed_bar["time"]),
-                        confirm_hits=hits
+                        confirm_hits=1
                     )
-                    if signal and hits >= MIN_CONFIRM_HITS:
-                        if emit_final_signal(symbol, closed_bar["time"], price, 1, signal):
-                            active_trade["entry_price"] = price
+                    if signal and signal["direction"] == locked_order["direction"]:
+                        emit_final_signal(symbol, closed_bar["time"], price, signal)
                     else:
-                        log(f"{symbol}: pre-alert cancelled: {diag}")
+                        log(f"{symbol}: closed-bar confirmation failed: {diag}")
                         send_cancelled_pair_alert(symbol, locked_order["direction"])
                         locked_order = None
 
@@ -1441,6 +1437,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
             seconds_left = (current["time"] + TIMEFRAME) - feed_time
 
+            # Pre-alert only (no live-bar final emission)
             if locked_order is None and PRE_ALERT_MIN <= seconds_left <= PRE_ALERT_MAX:
                 if now - staged_at.get(symbol, 0) >= 2:
                     staged_at[symbol] = now
@@ -1449,7 +1446,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         window,
                         symbol,
                         compute_entry_timestamp(current["time"]),
-                        confirm_hits=1
+                        confirm_hits=0
                     )
                     log(f"{symbol} ({int(seconds_left)}s): {diag}")
 
@@ -1467,34 +1464,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         send_pre_signal_pair_alert(
                             symbol, payout, entry_str, seconds_left, signal["direction"]
                         )
-
-            if locked_order and symbol != locked_order["symbol"]:
-                continue
-
-            if CONFIRM_WINDOW_MIN <= seconds_left <= CONFIRM_WINDOW_MAX and not current.get("final_verified"):
-                key = (symbol, current["time"], locked_order["direction"] if locked_order else "")
-                next_hits = confirm_hits.get(key, 0) + 1
-                window = build_live_window(symbol, histories, current)
-                signal, diag = evaluate_candles_pullback(
-                    window,
-                    symbol,
-                    compute_entry_timestamp(current["time"]),
-                    confirm_hits=next_hits
-                )
-
-                if signal:
-                    key = (symbol, current["time"], signal["direction"])
-                    confirm_hits[key] = confirm_hits.get(key, 0) + 1
-
-                    if confirm_hits[key] >= MIN_CONFIRM_HITS:
-                        current["final_verified"] = True
-                        emit_final_signal(symbol, current["time"], price, seconds_left, signal)
-                elif seconds_left <= 1.0:
-                    current["final_verified"] = True
-                    if locked_order and locked_order["symbol"] == symbol:
-                        log(f"{symbol}: final check failed: {diag}")
-                        send_cancelled_pair_alert(symbol, locked_order["direction"])
-                        locked_order = None
 
     finally:
         response.close()
@@ -1529,6 +1498,7 @@ def main():
     log(
         f"{VERSION} starting | M1 | expiry 60s | min={MIN_STRATEGIES_PASS} max_opp={MAX_OPPOSING_VOTES} | "
         f"KELTNER({KELTNER_EMA_PERIOD},{KELTNER_MULTIPLIER}) REQ={REQUIRE_KELTNER} | "
+        f"ANTI-SPIKE ext<={MAX_EXTENSION_FROM_KELTNER_MID_ATR}ATR body<={MAX_CANDLE_BODY_ATR}ATR | "
         f"ELDER{ELDER_EMA_PERIOD} | EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} | POC{POC30_PERIOD} | "
         f"RSI{RSI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
         f"STOCH({STOCH_K_PERIOD},{STOCH_SMOOTH_K},{STOCH_D_PERIOD}) | "
