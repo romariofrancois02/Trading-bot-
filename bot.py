@@ -10,14 +10,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — 10 INDICATORS (7/10) + MANDATORY KELTNER
+# ROMARIO PRO — 10 INDICATORS (7/0, 8/0, 9/0, 10/0) + MANDATORY KELTNER
 # EMA9/21 + POC30 + RSI14 + ADX14 + ELDER13 + STOCH + ST + MACD + ICHIMOKU + PSAR
 # Gate obligatwa: KELTNER (20, 1.5)
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO EMA9-21 7/10 (KELTNER+ELDER)"
+VERSION = "ROMARIO PRO 7-0/8-0/9-0 (KELTNER+ELDER)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -37,7 +37,8 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 85
 
 TOTAL_STRATEGIES = 10
-MIN_STRATEGIES_PASS = 9
+MIN_STRATEGIES_PASS = 7
+MAX_OPPOSING_VOTES = 0
 REQUIRE_KELTNER = True
 
 # =====================================================
@@ -185,7 +186,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-EMA921-7of10/4.1",
+            "User-Agent": "RomarioPro-EMA921-7of0/4.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -371,7 +372,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Siyal final ap tann konfimasyon (7/10 + KELTNER obligatwa).\n"
+        f"⏳ Siyal final ap tann konfimasyon ({MIN_STRATEGIES_PASS}/0 + KELTNER obligatwa).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -394,7 +395,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
-        f"📊 Estrateji dakò: {signal_data['passed_rules']}/{TOTAL_STRATEGIES}\n"
+        f"📊 Vòt: {signal_data['passed_rules']}/{signal_data['opposing_rules']} (0 kont)\n"
         f"🧭 {vote_text}\n"
         f"🔒 KELTNER(gate): {signal_data['keltner_vote'] or '-'} ({format_price(signal_data['keltner_lower'])} / {format_price(signal_data['keltner_upper'])})\n"
         f"⚡ EMA9:   {format_price(signal_data['ema9'])}\n"
@@ -864,7 +865,7 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
 
 
 # =====================================================
-# MAIN SIGNAL EVALUATION (7/10 + KELTNER OBLIGATWA)
+# MAIN SIGNAL EVALUATION (7/0, 8/0, 9/0, 10/0 + KELTNER OBLIGATWA)
 # =====================================================
 
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
@@ -953,17 +954,19 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     call_votes = sum(v == "CALL" for v in votes.values())
     put_votes = sum(v == "PUT" for v in votes.values())
 
-    if call_votes >= MIN_STRATEGIES_PASS and call_votes > put_votes:
+    if call_votes >= MIN_STRATEGIES_PASS and put_votes <= MAX_OPPOSING_VOTES:
         direction = "CALL"
         passed = call_votes
-    elif put_votes >= MIN_STRATEGIES_PASS and put_votes > call_votes:
+        opposing = put_votes
+    elif put_votes >= MIN_STRATEGIES_PASS and call_votes <= MAX_OPPOSING_VOTES:
         direction = "PUT"
         passed = put_votes
+        opposing = call_votes
     else:
         return None, f"NO_SETUP | {votes} | CALL={call_votes} PUT={put_votes} | ADX={adx:.1f}"
 
     if REQUIRE_KELTNER and keltner_vote != direction:
-        return None, f"KELTNER_BLOCKED | need={direction} got={keltner_vote or '-'} | votes={passed}/{TOTAL_STRATEGIES}"
+        return None, f"KELTNER_BLOCKED | need={direction} got={keltner_vote or '-'} | votes={passed}/{opposing}"
 
     spread = abs(ema9 - ema21) / max(abs(ema21), 1e-9)
     ratio_score = (passed / float(TOTAL_STRATEGIES)) * 22.0
@@ -984,6 +987,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "win_prob": prob_int,
         "signal_grade": grade,
         "passed_rules": passed,
+        "opposing_rules": opposing,
         "total_rules": TOTAL_STRATEGIES,
         "votes": votes,
         "keltner_vote": keltner_vote,
@@ -1013,7 +1017,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "psar_vote": psar_vote,
         "psar_val": psar_val,
     }, (
-        f"VALID_{direction} | win={prob_int}% ({grade}) | votes={passed}/{TOTAL_STRATEGIES} | "
+        f"VALID_{direction} | win={prob_int}% ({grade}) | votes={passed}/{opposing} | "
         f"KELTNER={keltner_vote} ELDER={elder_vote or '-'} "
         f"EMA9={format_price(ema9)} EMA21={format_price(ema21)} "
         f"ADX={adx:.2f} ST={st_vote} MACD={macd_vote or '-'} "
@@ -1290,7 +1294,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
         log(
             f"{sym}: FINAL {signal_data['direction']} payout={payout:.0f}% win={signal_data['win_prob']}% "
-            f"{signal_data['passed_rules']}/{TOTAL_STRATEGIES}; next candle {entry_str}"
+            f"{signal_data['passed_rules']}/{signal_data['opposing_rules']}; next candle {entry_str}"
         )
         return True
 
@@ -1523,7 +1527,7 @@ def main():
     global last_scan_time
 
     log(
-        f"{VERSION} starting | M1 | expiry 60s | {MIN_STRATEGIES_PASS}/{TOTAL_STRATEGIES} | "
+        f"{VERSION} starting | M1 | expiry 60s | min={MIN_STRATEGIES_PASS} max_opp={MAX_OPPOSING_VOTES} | "
         f"KELTNER({KELTNER_EMA_PERIOD},{KELTNER_MULTIPLIER}) REQ={REQUIRE_KELTNER} | "
         f"ELDER{ELDER_EMA_PERIOD} | EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} | POC{POC30_PERIOD} | "
         f"RSI{RSI_PERIOD} | ADX{ADX_PERIOD} {ADX_MIN:.0f}-{ADX_MAX:.0f} | "
