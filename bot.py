@@ -6,17 +6,20 @@ import logging
 import threading
 import requests
 
+import numpy as np
+import pandas as pd
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — PRICE ACTION EXPERT (15 CANDLES)
-# NO PREPARE / NO CANCEL — SIGNAL AT 10s LEFT
+# ROMARIO PRO — PRICE ACTION SCANNER (15 CANDLES)
+# BATCH 120s | ANTI-REVERSAL LAST5 | 10s SIGNAL ONLY
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO — PRICE ACTION EXPERT"
+VERSION = "ROMARIO PRO — PRICE ACTION SCANNER"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -25,6 +28,8 @@ TIMEFRAME = 60
 EXPIRATION = 60
 
 MIN_PAYOUT = 88.0
+BATCH_SECONDS = 120          # Eskane chak gwoup 5 pè pandan 2 minit konplè
+RESCAN_INTERVAL = BATCH_SECONDS
 SIGNAL_SECONDS_LEFT = 10.0   # Voye siyal la dirèkteman a <= 10s rete (san PREPARE)
 
 MAX_SIGNALS_PER_RUN = 1
@@ -32,10 +37,9 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 60
-MIN_CANDLES = 26
+MIN_CANDLES = 25
 
 LOSS_COOLDOWN_SECONDS = 3600        # 60 minit apre 1 LOSS sou menm pè a
 SERVER_503_COOLDOWN_SECONDS = 1800
@@ -108,7 +112,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-PriceAction/1.0",
+            "User-Agent": "RomarioPro-PAScanner/2.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -302,103 +306,124 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# PRICE ACTION EXPERT (15 DÈNYE BOUJI YO)
+# MOTÈ SCANNER PRICE ACTION 15 BOUJI (KORIJE & PWÒP)
 # =====================================================
 
-def analyze_pro_price_action(candles, pair, payout, next_candle_str):
-    if len(candles) < MIN_CANDLES:
+def _to_dataframe(candles_or_df):
+    if isinstance(candles_or_df, pd.DataFrame):
+        return candles_or_df.reset_index(drop=True)
+    if not candles_or_df:
+        return pd.DataFrame()
+    return pd.DataFrame(candles_or_df).reset_index(drop=True)
+
+
+def analyze_pro_price_action(candles_or_df, pair, payout, next_candle_str):
+    df = _to_dataframe(candles_or_df)
+    if len(df) < MIN_CANDLES:
         return None, None
 
-    w15 = candles[-16:-1]
-    c_prev2 = candles[-3]
-    c_prev1 = candles[-2]
-    c_curr = candles[-1]
+    required = {"open", "high", "low", "close"}
+    if not required.issubset(df.columns):
+        return None, None
+
+    w15     = df.iloc[-16:-1]   # 15 dènye bouji ki fèmen
+    last5   = df.iloc[-6:-1]    # 5 dènye bouji ki fèmen (anti-viraj)
+    c_prev2 = df.iloc[-3]
+    c_prev1 = df.iloc[-2]
+    c_curr  = df.iloc[-1]       # Bouji aktyèl la (a 10s rete)
 
     price = float(c_curr["close"])
 
-    # 1. Estrikti 15 bouji (7 premye vs 8 dènye)
-    part1 = w15[:7]
-    part2 = w15[7:]
+    # 1. Estrikti 15 Bouji (Premye 7 vs Dènye 8)
+    part1 = w15.iloc[:7]
+    part2 = w15.iloc[7:]
+    hh = float(part2["high"].max()) > float(part1["high"].max())
+    hl = float(part2["low"].min()) > float(part1["low"].min())
+    lh = float(part2["high"].max()) < float(part1["high"].max())
+    ll = float(part2["low"].min()) < float(part1["low"].min())
 
-    hh = max(c["high"] for c in part2) > max(c["high"] for c in part1)
-    hl = min(c["low"] for c in part2) > min(c["low"] for c in part1)
-    lh = max(c["high"] for c in part2) < max(c["high"] for c in part1)
-    ll = min(c["low"] for c in part2) < min(c["low"] for c in part1)
+    # 2. Bwat Sipò & Rezistans Lokal (10 bouji anvan 2 dènye yo)
+    box = df.iloc[-13:-3]
+    res_local = float(box["high"].max())
+    sup_local = float(box["low"].min())
+    box_height = (res_local - sup_local) + 1e-9
 
-    # 2. Nivo Sipò & Rezistans Lokal (12 bouji anvan 2 dènye yo)
-    box = candles[-15:-3]
-    res_local = max(c["high"] for c in box)
-    sup_local = min(c["low"] for c in box)
-
-    # Gran Sipò & Rezistans 25 bouji
-    macro_slice = candles[-25:-1]
-    macro_res = max(c["high"] for c in macro_slice)
-    macro_sup = min(c["low"] for c in macro_slice)
+    # Gran Nivo 25 bouji (espas lib)
+    macro_slice = df.iloc[-25:-1]
+    macro_res = float(macro_slice["high"].max())
+    macro_sup = float(macro_slice["low"].min())
     macro_range = (macro_res - macro_sup) + 1e-9
 
-    # 3. Anatomi bouji aktyèl la
-    curr_range = (c_curr["high"] - c_curr["low"]) + 1e-9
-    curr_body = abs(c_curr["close"] - c_curr["open"])
+    # 3. Anatomi Bouji Aktyèl la (a 10s rete)
+    curr_high = float(c_curr["high"])
+    curr_low = float(c_curr["low"])
+    curr_open = float(c_curr["open"])
+    curr_range = (curr_high - curr_low) + 1e-9
+    curr_body = abs(price - curr_open)
     body_pct = (curr_body / curr_range) * 100.0
-    top_wick_pct = ((c_curr["high"] - max(c_curr["open"], c_curr["close"])) / curr_range) * 100.0
-    bot_wick_pct = ((min(c_curr["open"], c_curr["close"]) - c_curr["low"]) / curr_range) * 100.0
+    top_wick_pct = ((curr_high - max(curr_open, price)) / curr_range) * 100.0
+    bot_wick_pct = ((min(curr_open, price) - curr_low) / curr_range) * 100.0
 
-    # --- CALL (HAUSSIER) ---
-    is_bullish_structure = (hh and hl) or (c_prev1["close"] > res_local and c_curr["close"] > res_local)
-    if is_bullish_structure:
-        clean_bull_candle = (
-            (c_curr["close"] > c_curr["open"])
-            and (body_pct >= 60.0)
-            and (top_wick_pct <= 15.0)
-        )
+    prev2_open, prev2_close = float(c_prev2["open"]), float(c_prev2["close"])
+    prev1_open, prev1_close = float(c_prev1["open"]), float(c_prev1["close"])
+    prev1_high, prev1_low = float(c_prev1["high"]), float(c_prev1["low"])
+    prev2_high, prev2_low = float(c_prev2["high"]), float(c_prev2["low"])
+    last5_close_mean = float(last5["close"].mean())
+
+    # --- SCAN CALL (HAUSSIER) ---
+    last5_not_falling = (price > last5_close_mean) and (price > prev1_low)
+    is_bullish = ((hh and hl) or (prev1_close > res_local)) and last5_not_falling
+
+    if is_bullish:
+        clean_bull = (price > curr_open) and (body_pct >= 62.0) and (top_wick_pct <= 15.0)
         has_room_up = ((macro_res - price) > (macro_range * 0.12)) or (price > macro_res)
-        breakout_up = (c_curr["close"] > res_local) and (c_prev1["close"] > c_prev1["open"])
+
+        breakout_up = (price > res_local) and (prev1_close >= res_local - box_height * 0.25)
         pullback_up = (
-            (c_prev2["close"] < c_prev2["open"])
-            and (c_prev1["close"] > c_prev1["open"])
-            and (c_curr["close"] > c_prev1["high"])
+            (prev2_close < prev2_open)
+            and (prev1_close > prev1_open)
+            and (price > max(prev1_high, prev2_high))
         )
 
-        if clean_bull_candle and has_room_up and (breakout_up or pullback_up):
+        if clean_bull and has_room_up and (breakout_up or pullback_up):
             setup_label = "Kasir Rezistans Pwòp (Breakout)" if breakout_up else "Rejè Pullback & Kontinyasyon"
             msg = (
                 f"🤖 {VERSION} 💎\n"
                 f"🟢 CALL | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-                f"📊 Analiz 15 Bouji: Estrikti Haussier (HH + HL)\n"
+                f"📊 Estrikti 15 Bouji: Haussier (HH + HL + Last5 OK)\n"
                 f"🧱 Nivo Kle: Rezistans {res_local:.5f} | Sipò {sup_local:.5f}\n"
                 f"🕯️ Konfigirasyon: {setup_label}\n"
-                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anwo {top_wick_pct:.0f}% (Pwòp)\n"
+                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anwo {top_wick_pct:.0f}%\n"
                 f"🎯 Kot Referans: {price:.5f}\n"
                 f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
                 f"⚠️ Analiz teknik Price Action, pa garanti WIN."
             )
             return "CALL", msg
 
-    # --- PUT (BAISSIER) ---
-    is_bearish_structure = (lh and ll) or (c_prev1["close"] < sup_local and c_curr["close"] < sup_local)
-    if is_bearish_structure:
-        clean_bear_candle = (
-            (c_curr["close"] < c_curr["open"])
-            and (body_pct >= 60.0)
-            and (bot_wick_pct <= 15.0)
-        )
+    # --- SCAN PUT (BAISSIER) ---
+    last5_not_rising = (price < last5_close_mean) and (price < prev1_high)
+    is_bearish = ((lh and ll) or (prev1_close < sup_local)) and last5_not_rising
+
+    if is_bearish:
+        clean_bear = (price < curr_open) and (body_pct >= 62.0) and (bot_wick_pct <= 15.0)
         has_room_down = ((price - macro_sup) > (macro_range * 0.12)) or (price < macro_sup)
-        breakout_down = (c_curr["close"] < sup_local) and (c_prev1["close"] < c_prev1["open"])
+
+        breakout_down = (price < sup_local) and (prev1_close <= sup_local + box_height * 0.25)
         pullback_down = (
-            (c_prev2["close"] > c_prev2["open"])
-            and (c_prev1["close"] < c_prev1["open"])
-            and (c_curr["close"] < c_prev1["low"])
+            (prev2_close > prev2_open)
+            and (prev1_close < prev1_open)
+            and (price < min(prev1_low, prev2_low))
         )
 
-        if clean_bear_candle and has_room_down and (breakout_down or pullback_down):
+        if clean_bear and has_room_down and (breakout_down or pullback_down):
             setup_label = "Kasir Sipò Pwòp (Breakout)" if breakout_down else "Rejè Pullback & Kontinyasyon"
             msg = (
                 f"🤖 {VERSION} 💎\n"
                 f"🔴 PUT | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-                f"📊 Analiz 15 Bouji: Estrikti Baissier (LH + LL)\n"
+                f"📊 Estrikti 15 Bouji: Baissier (LH + LL + Last5 OK)\n"
                 f"🧱 Nivo Kle: Sipò {sup_local:.5f} | Rezistans {res_local:.5f}\n"
                 f"🕯️ Konfigirasyon: {setup_label}\n"
-                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anba {bot_wick_pct:.0f}% (Pwòp)\n"
+                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anba {bot_wick_pct:.0f}%\n"
                 f"🎯 Kot Referans: {price:.5f}\n"
                 f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
                 f"⚠️ Analiz teknik Price Action, pa garanti WIN."
@@ -415,8 +440,8 @@ def score_setup_quality(candles, payout=MIN_PAYOUT):
     if direction:
         return 100.0
     w15 = candles[-15:]
-    rng = max(c["high"] - c["low"] for c in w15) - min(c["low"] for c in w15)
-    return round(min(90.0, rng * 10000.0), 2)
+    rng = max(c["high"] for c in w15) - min(c["low"] for c in w15)
+    return round(float(np.clip(rng * 10000.0, 0.0, 90.0)), 2)
 
 
 # =====================================================
@@ -574,6 +599,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         return "rescan"
 
     payout_map = {x["symbol"]: x["payout"] for x in monitored}
+    batch_started_at = time.time()
+    emitted_bar_times = {}
 
     response = api_get(
         "/v1/stream",
@@ -587,7 +614,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     active_trade = None
     event_name = ""
 
-    log("Stream monitoring (10s signal, NO PREPARE): " + ", ".join(symbols))
+    log(f"Stream monitoring ({BATCH_SECONDS}s batch, 10s signal, NO PREPARE): " + ", ".join(symbols))
 
     try:
         for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
@@ -600,7 +627,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if signals_sent >= MAX_SIGNALS_PER_RUN and active_trade is None:
                 return "stop"
 
-            if active_trade is None and time.time() - last_scan_time >= RESCAN_INTERVAL:
+            if active_trade is None and (time.time() - batch_started_at) >= BATCH_SECONDS:
                 return "rescan"
 
             if active_trade is None and now >= deadline:
@@ -710,7 +737,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             entry_ts = compute_entry_timestamp(current["time"])
             payout = payout_map.get(symbol, 0.0)
 
-            if 0.0 <= seconds_left <= SIGNAL_SECONDS_LEFT and not current.get("signal_emitted"):
+            if (
+                0.0 <= seconds_left <= SIGNAL_SECONDS_LEFT
+                and emitted_bar_times.get(symbol) != current["time"]
+            ):
                 if not is_pair_ready(symbol, payout, entry_ts):
                     continue
 
@@ -724,7 +754,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
                 direction, msg = analyze_pro_price_action(window, symbol, live_payout, entry_str)
                 if direction and msg:
-                    current["signal_emitted"] = True
+                    emitted_bar_times[symbol] = current["time"]
                     if send_telegram_fn(msg):
                         mark_sent(symbol, entry_ts)
                         signals_sent += 1
@@ -765,7 +795,10 @@ def fetch_eligible_with_retry(deadline):
 def main():
     global last_scan_time
 
-    log(f"{VERSION} starting | M1 | expiry 60s | signal <= {SIGNAL_SECONDS_LEFT:.0f}s | min payout {MIN_PAYOUT:.0f}%")
+    log(
+        f"{VERSION} starting | M1 | batch {BATCH_SECONDS}s | "
+        f"signal <= {SIGNAL_SECONDS_LEFT:.0f}s | min payout {MIN_PAYOUT:.0f}%"
+    )
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
