@@ -65,12 +65,6 @@ def register_loss(pair):
 # 3. MOTÈ ANALIZ PRICE ACTION 30 BOUJI (SÈVO SCANNER LA)
 # ==============================================================================
 def analyze_price_action_30(df, pair, payout, next_candle_str):
-    """
-    - 30 Bouji: Trase gran Sipò & Rezistans ekran an
-    - 15 Bouji: Li estrikti tandans lan (HH/HL oswa LH/LL)
-    - 4 Bouji: Bloke mouvman ki deja fatige (4 bouji menm koulè)
-    - Anatomi Bouji: Kò >= 62% & Mèch kont direksyon <= 15%
-    """
     if df is None or len(df) < 35:
         return None, None
 
@@ -166,11 +160,9 @@ def analyze_price_action_30(df, pair, payout, next_candle_str):
 # 4. KONEKSYON OTCHARTS (DEVLOPÈ A KONEKTE 2 FONKSYON API LI YO LA A)
 # ==============================================================================
 def fetch_otcharts_symbols_from_api():
-    # TODO (Devlopè): Mete fonksyon ki rale lis pè OTC + payout ou deja genyen an la a
     raise NotImplementedError("Konekte fonksyon symbol list OTCharts ou a isit la")
 
 def fetch_otcharts_candles_from_api(pair, count=40):
-    # TODO (Devlopè): Mete fonksyon ki rale dènye `count` bouji M1 (DataFrame: open, high, low, close)
     raise NotImplementedError("Konekte fonksyon bouji M1 OTCharts ou a isit la")
 
 # ==============================================================================
@@ -185,7 +177,6 @@ def run_scanner():
     while True:
         try:
             now = time.time()
-            # 1. Rale & filtre pè ki kalifye yo (san rate-limit)
             all_symbols = get_symbols_safe(fetch_otcharts_symbols_from_api)
             eligible = [
                 s for s in all_symbols
@@ -198,7 +189,6 @@ def run_scanner():
                 time.sleep(10)
                 continue
 
-            # 2. Wotasyon gwoup pè chak 120 segonn
             if not active_batch or (now - last_rotate) >= BATCH_ROTATE:
                 start = (batch_index * BATCH_SIZE) % len(eligible)
                 active_batch = eligible[start:start + BATCH_SIZE]
@@ -206,7 +196,6 @@ def run_scanner():
                 last_rotate = now
                 print(f"[SCAN] Monitoring: {[x['pair'] for x in active_batch]}")
 
-            # 3. Kalkile konbyen segonn ki rete nan bouji M1 aktyèl la
             utc_now = datetime.datetime.now(datetime.timezone.utc)
             est_now = utc_now - datetime.timedelta(hours=5)
             seconds_left = 60 - est_now.second
@@ -214,9 +203,28 @@ def run_scanner():
             next_candle_str = next_candle_dt.strftime("%I:%M:%S %p")
             candle_key = next_candle_dt.strftime("%Y-%m-%d %H:%M")
 
-            # 4. Voye siyal dirèkteman lè 8s a 11s rete (san PREPARE)
             if 8 <= seconds_left <= 11:
                 for item in active_batch:
                     pair = item["pair"]
                     payout = item["payout"]
 
+                    if sent_candles.get(pair) == candle_key:
+                        continue
+
+                    df = fetch_otcharts_candles_from_api(pair, count=40)
+                    direction, msg = analyze_price_action_30(df, pair, payout, next_candle_str)
+
+                    if direction and msg:
+                        sent_candles[pair] = candle_key
+                        send_telegram(msg)
+                        print(f"[SIGNAL SENT] {pair} -> {direction} @ {next_candle_str}")
+
+                    time.sleep(0.35)
+
+            time.sleep(SCAN_INTERVAL)
+
+        except Exception as e:
+            print(f"[LOOP ERROR] {e}")
+            time.sleep(10)
+
+if __name__ == "__main__":
