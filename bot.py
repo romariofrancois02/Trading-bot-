@@ -167,7 +167,6 @@ def analyze_price_action_30(df, pair, payout, next_candle_str):
 # ==============================================================================
 def fetch_otcharts_symbols_from_api():
     # TODO (Devlopè): Mete fonksyon ki rale lis pè OTC + payout ou deja genyen an la a
-    # Egzanp retou: [{"pair": "EURUSD_otc", "payout": 92}, ...]
     raise NotImplementedError("Konekte fonksyon symbol list OTCharts ou a isit la")
 
 def fetch_otcharts_candles_from_api(pair, count=40):
@@ -217,3 +216,7 @@ def run_scanner():
 
             # 4. Voye siyal dirèkteman lè 8s a 11s rete (san PREPARE)
             if 8 <= seconds_left <= 11:
+                for item in active_batch:
+                    pair = item["pair"]
+                    payout = item["payout"]
+
