@@ -14,7 +14,7 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — PRICE ACTION PULLBACK (ALL MARKETS)
-# ALL OPEN OTC MARKETS UNLOCKED | BEST SIGNAL SELECTOR
+# PLAN LIMIT: MAX 5 STREAM PAIRS | FULL 32-PAIR SCAN
 # ANTI-OVEREXTENSION (4 CANDLES) | NO BREAKOUT
 # BATCH 120s | 10s SIGNAL ONLY | M1 | 60s EXPIRY | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
@@ -29,21 +29,21 @@ TIMEFRAME = 60
 EXPIRATION = 60
 
 MIN_PAYOUT = 88.0
-BATCH_SECONDS = 120          # Eskane gwoup pè yo pandan 2 minit konplè
+BATCH_SECONDS = 120          # Eskane gwoup 5 pè pandan 2 minit konplè
 RESCAN_INTERVAL = BATCH_SECONDS
 SIGNAL_SECONDS_LEFT = 10.0   # Voye siyal la dirèkteman a <= 10s rete (san PREPARE)
 
 MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 580
 
-MAX_STREAM_PAIRS = 12        # Pi gwo gwoup pou kouvri plis mache an menm tan
+MAX_STREAM_PAIRS = 5         # Limit plan OTCharts: 5 pè pa stream
 MAX_RECONNECTS = 5
 
 CANDLE_LIMIT = 60
 MIN_CANDLES = 25
 
 LOSS_COOLDOWN_SECONDS = 3600        # 60 minit apre 1 LOSS sou menm pè a
-SERVER_503_COOLDOWN_SECONDS = 300   # 5 minit sèlman si sèvè a bay 503
+SERVER_503_COOLDOWN_SECONDS = 300   # 5 minit si sèvè a bay 503
 
 # Tout mache debloke — pa gen blacklist fiks
 EXOTIC_BLACKLIST = set()
@@ -107,7 +107,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-PAPullback-AllMarkets/4.0",
+            "User-Agent": "RomarioPro-PAPullback-Stream5/4.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -211,7 +211,7 @@ def api_get(path, params=None, stream=False):
             )
 
             if stream and response.status_code == 400:
-                body = response.text[:200]
+                body = response.text[:240]
                 response.close()
                 raise StreamBadRequestError(f"400 Bad Request: {body}")
 
@@ -579,15 +579,20 @@ def build_live_window(symbol, histories, current_bar):
 
 
 def select_best_batch(ranked, limit, rotation_idx):
-    """Chwazi pi bon pè yo an tèt + fè wotasyon sou rès mache yo."""
+    """Chwazi 2 pi bon pè yo + wotasyon sou rès mache yo (total <= 5)."""
+    limit = min(limit, MAX_STREAM_PAIRS)
     if not ranked:
         return [], rotation_idx
 
-    top_count = min(limit, max(1, limit // 2))
-    top_picks = ranked[:top_count]
+    now = time.time()
+    eligible_pool = [x for x in ranked if now >= pair_cooldown.get(x["symbol"], 0.0)]
+    pool = eligible_pool if eligible_pool else ranked
+
+    top_count = min(limit, 2)
+    top_picks = pool[:top_count]
     picked_syms = {x["symbol"] for x in top_picks}
 
-    rest = [x for x in ranked if x["symbol"] not in picked_syms]
+    rest = [x for x in pool if x["symbol"] not in picked_syms]
     rotating_picks = []
     next_idx = rotation_idx
 
@@ -627,7 +632,7 @@ def finalize_pending_trade(pending, last_prices):
 # =====================================================
 
 def run_live_stream(monitored, histories, current_bars, deadline):
-    symbols = [x["symbol"] for x in monitored if not is_symbol_503_blocked(x["symbol"])]
+    symbols = [x["symbol"] for x in monitored[:MAX_STREAM_PAIRS] if not is_symbol_503_blocked(x["symbol"])]
     if not symbols:
         return "rescan"
 
@@ -647,7 +652,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     active_trade = None
     event_name = ""
 
-    log(f"Stream monitoring ({len(symbols)} markets, {BATCH_SECONDS}s batch, 10s BEST SIGNAL): " + ", ".join(symbols))
+    log(f"Stream monitoring ({len(symbols)}/{MAX_STREAM_PAIRS} markets, {BATCH_SECONDS}s batch, 10s BEST SIGNAL): " + ", ".join(symbols))
 
     try:
         for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
@@ -787,7 +792,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
                 direction, msg, score = evaluate_price_action(window, symbol, live_payout, entry_str)
                 if direction and msg:
-                    # Tcheke si gen lòt pè nan batch la ki deja gen pi gwo nòt sou menm bouji a
                     best_other_score = 0.0
                     for other_sym, other_bar in current_bars.items():
                         if other_sym == symbol or other_bar.get("time") != current["time"]:
@@ -844,8 +848,8 @@ def main():
     global last_scan_time
 
     log(
-        f"{VERSION} starting | ALL OPEN OTC MARKETS | batch {BATCH_SECONDS}s | "
-        f"signal <= {SIGNAL_SECONDS_LEFT:.0f}s | min payout {MIN_PAYOUT:.0f}%"
+        f"{VERSION} starting | ALL OPEN OTC MARKETS | stream max {MAX_STREAM_PAIRS} | "
+        f"batch {BATCH_SECONDS}s | signal <= {SIGNAL_SECONDS_LEFT:.0f}s | min payout {MIN_PAYOUT:.0f}%"
     )
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -876,7 +880,7 @@ def main():
     last_scan_time = time.time()
 
     current_batch, rotation_idx = select_best_batch(ranked, active_limit, rotation_idx)
-    log("Top selected: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in current_batch))
+    log("Top selected (5): " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in current_batch))
 
     while datetime.now(USER_TZ).timestamp() < deadline:
         try:
@@ -893,7 +897,7 @@ def main():
                 active_limit = min(MAX_STREAM_PAIRS, len(ranked))
                 current_batch, rotation_idx = select_best_batch(ranked, active_limit, rotation_idx)
                 current_bars.clear()
-                log("Next best batch: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in current_batch))
+                log("Next best batch (5): " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in current_batch))
                 last_scan_time = time.time()
                 continue
 
@@ -907,9 +911,10 @@ def main():
 
         except StreamBadRequestError as exc:
             log(f"Stream rejected request: {exc}")
-            if active_limit > 1:
-                active_limit -= 1
-                time.sleep(1.5)
+            active_limit = min(MAX_STREAM_PAIRS, max(1, active_limit - 1))
+            current_batch = current_batch[:active_limit]
+            time.sleep(1.5)
+            if active_limit >= 1 and current_batch:
                 continue
             break
 
