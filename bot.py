@@ -10,11 +10,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — v6.0 BALANCED CLOSED-BAR (NO DOUBLE-COUNT)
+# ROMARIO PRO — v6.1 BALANCED + GLOBAL GATE + SWARM
 # M1 | EXPIRATION 60s | OTC | Manual alerts only
 # =====================================================
 
-VERSION = "ROMARIO PRO v6.0 (BALANCED + ANTI-SPIKE)"
+VERSION = "ROMARIO PRO v6.1 (BALANCED + GLOBAL GATE)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -45,6 +45,13 @@ ADX_MAX = 42.0
 MAX_EXTENSION_FROM_KELTNER_MID_ATR = 2.05
 MAX_CANDLE_BODY_ATR = 2.25
 MAX_OPPOSING_WICK_RATIO = 0.55
+
+# Global gate + Swarm agreement (clean trend/velocity check)
+REQUIRE_SWARM_GATE = True
+EMA20_PERIOD = 20
+SWARM_ATR_PERIOD = 14
+MIN_DC10_ATR = 0.35
+MIN_SLOPE_ATR = 0.20
 
 # Indicator parameters
 EMA_FAST_PERIOD = 9
@@ -97,6 +104,7 @@ PRE_ALERT_MIN = 10.0
 
 LOSS_COOLDOWN_SECONDS = 1800
 SERVER_503_COOLDOWN_SECONDS = 1800
+MAX_SESSION_LOSSES = 2
 
 API_CONNECT_TIMEOUT = 4
 API_READ_TIMEOUT = 10
@@ -120,6 +128,9 @@ _state_lock = threading.Lock()
 sent_candles = {}
 pair_cooldown = {}
 symbol_503_until = {}
+session_losses = 0
+session_day = datetime.now(USER_TZ).strftime("%Y-%m-%d")
+session_stop_notified = False
 last_scan_time = time.time()
 
 
@@ -147,7 +158,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-v6/6.0",
+            "User-Agent": "RomarioPro-v6/6.1",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -175,6 +186,21 @@ def format_display_pair(symbol):
     if len(clean) == 6 and clean.isalpha() and not core.startswith("#"):
         return f"{clean[:3].upper()}/{clean[3:].upper()}{suffix}"
     return raw
+
+
+def sync_session_day_locked():
+    global session_losses, session_day, session_stop_notified
+    today = datetime.now(USER_TZ).strftime("%Y-%m-%d")
+    if today != session_day:
+        session_day = today
+        session_losses = 0
+        session_stop_notified = False
+
+
+def is_session_stopped():
+    with _state_lock:
+        sync_session_day_locked()
+        return session_losses >= MAX_SESSION_LOSSES
 
 
 def is_symbol_503_blocked(symbol):
@@ -206,6 +232,9 @@ def compute_entry_timestamp(bar_time):
 def can_send_signal(pair, entry_time, commit=False):
     now = time.time()
     with _state_lock:
+        sync_session_day_locked()
+        if session_losses >= MAX_SESSION_LOSSES:
+            return False, "session_stop_2_loss"
         if now < pair_cooldown.get(pair, 0):
             return False, "pair_in_30m_cooldown"
         if sent_candles.get(pair) == entry_time:
@@ -216,8 +245,16 @@ def can_send_signal(pair, entry_time, commit=False):
 
 
 def register_loss(pair):
+    global session_losses, session_stop_notified
+    should_notify_stop = False
     with _state_lock:
+        sync_session_day_locked()
         pair_cooldown[pair] = time.time() + LOSS_COOLDOWN_SECONDS
+        session_losses += 1
+        if session_losses >= MAX_SESSION_LOSSES and not session_stop_notified:
+            session_stop_notified = True
+            should_notify_stop = True
+    return should_notify_stop
 
 
 def api_get(path, params=None, stream=False):
@@ -297,7 +334,7 @@ def send_telegram_fn(message):
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Ap tann fèmti bouji M1 (gate ADX + KELTNER + ANTI-SPIKE).\n"
+        f"⏳ Ap tann fèmti bouji M1 (gate ADX + KELTNER + SWARM).\n"
         f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
@@ -316,15 +353,19 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
     votes = signal_data["votes"]
     vote_text = " | ".join(f"{k}:{v or '-'}" for k, v in votes.items())
 
+    with _state_lock:
+        losses_now = session_losses
+
     return (
         f"🤖 {VERSION}\n"
         f"{emoji} {direction} | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-        f"🎯 Win rate estimasyon: {signal_data['win_prob']}% ({signal_data['signal_grade']})\n"
+        f"🧭 Akò: {signal_data['agreement_tag']} ({signal_data['swarm_detail']})\n"
         f"📊 Vòt: {signal_data['passed_rules']}/{signal_data['opposing_rules']} (max kont: {MAX_OPPOSING_VOTES})\n"
         f"🧭 {vote_text}\n"
         f"🔒 ADX14(gate): {signal_data['adx14']:.2f} | KELTNER: {signal_data['keltner_vote'] or '-'}\n"
         f"⚡ EMA9: {format_price(signal_data['ema9'])} | EMA21: {format_price(signal_data['ema21'])}\n"
         f"📊 POC30: {format_price(signal_data['poc30'])} | RSI14: {signal_data['rsi14']:.2f}\n"
+        f"🛑 Sesyon LOSS: {losses_now}/{MAX_SESSION_LOSSES} | Miz fiks rekòmande: $1\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -335,10 +376,20 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
     display = format_display_pair(pair)
     if is_win:
         msg = f"✅ WIN | {display} | {format_price(entry_price)} → {format_price(exit_price)}"
-    else:
-        register_loss(pair)
-        msg = f"❌ LOSS | {display} | {format_price(entry_price)} → {format_price(exit_price)} | Poz 30m"
+        send_telegram_fn(msg)
+        return
+    stop_now = register_loss(pair)
+    with _state_lock:
+        losses_now = session_losses
+    msg = (
+        f"❌ LOSS | {display} | {format_price(entry_price)} → {format_price(exit_price)} "
+        f"| Poz 30m | Sesyon {losses_now}/{MAX_SESSION_LOSSES}"
+    )
     send_telegram_fn(msg)
+    if stop_now:
+        send_telegram_fn(
+            f"🛑 STOP SESYON: {MAX_SESSION_LOSSES} LOSS atenn pou jodi a. Pa antre sou kont reyèl ankò."
+        )
 
 
 def calculate_ema_series(values, period):
@@ -593,6 +644,44 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
     return None
 
 
+def evaluate_global_and_swarm(direction, candles, ema9, ema21, keltner_mid, keltner_vote, atr, adx):
+    closes = [c["close"] for c in candles]
+    ema20_s = calculate_ema_series(closes, EMA20_PERIOD)
+    atr14 = calculate_atr_last(candles, SWARM_ATR_PERIOD)
+    if not ema20_s or atr14 is None or atr14 <= 0 or atr is None or atr <= 0 or len(candles) < 12:
+        return False, "CONFLICT", "NO_DATA"
+
+    ema20 = ema20_s[-1]
+    close_now = closes[-1]
+    close_10 = closes[-11]
+    dc10_atr = (close_now - close_10) / atr14
+    slope_atr = (closes[-1] - closes[-6]) / atr14
+
+    if direction == "CALL":
+        ema_ok = ema9 > ema21
+        ema20_ok = close_now > ema20
+        dc10_ok = dc10_atr >= MIN_DC10_ATR
+        slope_ok = slope_atr >= MIN_SLOPE_ATR
+    else:
+        ema_ok = ema9 < ema21
+        ema20_ok = close_now < ema20
+        dc10_ok = dc10_atr <= -MIN_DC10_ATR
+        slope_ok = slope_atr <= -MIN_SLOPE_ATR
+
+    detail = f"dC10={dc10_atr:.2f},slope={slope_atr:.2f}"
+    if not ema_ok:
+        return False, "CONFLICT", f"EMA_ALIGN|{detail}"
+    if not ema20_ok:
+        return False, "CONFLICT", f"EMA20_POS|{detail}"
+    if REQUIRE_KELTNER and keltner_vote != direction:
+        return False, "CONFLICT", f"KELTNER|{detail}"
+    if not (dc10_ok and slope_ok):
+        return False, "CONFLICT", f"MOMENTUM|{detail}"
+    if not (ADX_MIN <= adx <= ADX_MAX):
+        return False, "CONFLICT", f"ADX_GATE|{detail}"
+    return True, "AGREED", detail
+
+
 def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confirm_hits=1):
     if len(candles) < MIN_CANDLES:
         return None, "not_enough_candles"
@@ -669,8 +758,11 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     else:
         return None, f"NO_SETUP | CALL={call_votes} PUT={put_votes} ADX={adx:.1f}"
 
-    if REQUIRE_KELTNER and keltner_vote != direction:
-        return None, f"KELTNER_BLOCKED | need={direction} got={keltner_vote or '-'}"
+    gate_ok, agreement_tag, swarm_detail = evaluate_global_and_swarm(
+        direction, candles, ema9, ema21, keltner_mid, keltner_vote, atr, adx
+    )
+    if REQUIRE_SWARM_GATE and not gate_ok:
+        return None, f"GATE_BLOCKED | {agreement_tag} | {swarm_detail}"
 
     # Anti-spike & anti-wick reversal gates
     ext_atr = abs(last["close"] - keltner_mid) / atr
@@ -687,13 +779,10 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     if direction == "PUT" and (lower_wick / total_range) > MAX_OPPOSING_WICK_RATIO:
         return None, f"LOWER_WICK_BLOCKED | {direction}"
 
-    prob_int = int(max(62, min(90, round(52.0 + (passed / TOTAL_STRATEGIES) * 28.0 + (5.0 if opposing == 0 else 0.0)))))
-    grade = "GOOD SIGNAL (A)" if prob_int >= 78 else "MODERATE (B)"
-
     return {
         "direction": direction,
-        "win_prob": prob_int,
-        "signal_grade": grade,
+        "agreement_tag": agreement_tag,
+        "swarm_detail": swarm_detail,
         "passed_rules": passed,
         "opposing_rules": opposing,
         "votes": votes,
@@ -704,7 +793,7 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         "poc30": poc30,
         "rsi14": rsi_curr,
         "adx14": adx,
-    }, f"VALID_{direction} | {passed}/{opposing} | ADX={adx:.1f}"
+    }, f"VALID_{direction} | {agreement_tag} | {passed}/{opposing} | ADX={adx:.1f}"
 
 
 def score_setup_quality(candles):
@@ -868,6 +957,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
     try:
         for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
+            if is_session_stopped():
+                return "stop"
             now = datetime.now(USER_TZ).timestamp()
             if active_trade and now >= active_trade["expiry_time"] + 3:
                 finalize_pending_trade(active_trade, last_prices)
@@ -955,7 +1046,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                     send_pre_signal_pair_alert(symbol, payout_map.get(symbol, MIN_PAYOUT), entry_str, seconds_left, signal["direction"])
     finally:
         response.close()
-    return "stop" if signals_sent >= MAX_SIGNALS_PER_RUN else "reconnect"
+    return "stop" if (signals_sent >= MAX_SIGNALS_PER_RUN or is_session_stopped()) else "reconnect"
 
 
 def fetch_eligible_with_retry(deadline):
@@ -973,6 +1064,9 @@ def main():
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials")
         sys.exit(1)
+    if is_session_stopped():
+        log("Session stop already active for today")
+        return
     deadline = datetime.now(USER_TZ).timestamp() + MAX_WAIT_SECONDS
     eligible = fetch_eligible_with_retry(deadline)
     if not eligible:
@@ -984,7 +1078,7 @@ def main():
     current_bars = {}
     reconnects = 0
     last_scan_time = time.time()
-    while datetime.now(USER_TZ).timestamp() < deadline:
+    while datetime.now(USER_TZ).timestamp() < deadline and not is_session_stopped():
         try:
             status = run_live_stream(ranked[:active_limit], histories, current_bars, deadline)
             if status == "stop":
