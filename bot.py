@@ -18,7 +18,6 @@ EXPIRATION = 60
 MIN_PAYOUT = 88.0
 BATCH_SECONDS = 120
 SIGNAL_SECONDS_LEFT = 10.0
-MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 580
 MAX_STREAM_PAIRS = 5
 CANDLE_LIMIT = 50
@@ -87,6 +86,7 @@ def api_get(path, params=None, stream=False):
 
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        log("Telegram credentials missing")
         return False
     url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
     try:
