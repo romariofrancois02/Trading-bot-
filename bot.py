@@ -227,4 +227,4 @@ def run_scanner():
             print(f"[LOOP ERROR] {e}")
             time.sleep(10)
 
-if __name__ == "__main__":
+run_scanner()
