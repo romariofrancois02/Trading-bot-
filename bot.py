@@ -10,11 +10,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — v6.1 BALANCED + GLOBAL GATE + SWARM
+# ROMARIO PRO — v6.3 ANTI-CHASE + GLOBAL GATE
 # M1 | EXPIRATION 60s | OTC | Manual alerts only
 # =====================================================
 
-VERSION = "ROMARIO PRO v6.1 (BALANCED + GLOBAL GATE)"
+VERSION = "ROMARIO PRO v6.3 (ANTI-CHASE + GLOBAL GATE)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -39,19 +39,21 @@ MIN_STRATEGIES_PASS = 8
 MAX_OPPOSING_VOTES = 1
 REQUIRE_KELTNER = True
 
-# Anti-spike & anti-reversal filters (M1 OTC)
+# Regime, anti-spike & anti-chase filters (M1 OTC)
 ADX_MIN = 22.0
 ADX_MAX = 42.0
-MAX_EXTENSION_FROM_KELTNER_MID_ATR = 2.05
-MAX_CANDLE_BODY_ATR = 2.25
-MAX_OPPOSING_WICK_RATIO = 0.55
+MAX_EXTENSION_FROM_KELTNER_MID_ATR = 1.65
+MAX_CANDLE_BODY_ATR = 1.75
+MAX_CHASE_MOVE_ATR = 1.15          # Blocks late entries after a big 1-bar run
+MAX_EMA9_GAP_ATR = 0.90           # Keeps entry close to EMA9 structure
+MAX_OPPOSING_WICK_RATIO = 0.50
 
-# Global gate + Swarm agreement (clean trend/velocity check)
+# Global gate + Swarm agreement
 REQUIRE_SWARM_GATE = True
 EMA20_PERIOD = 20
 SWARM_ATR_PERIOD = 14
-MIN_DC10_ATR = 0.35
-MIN_SLOPE_ATR = 0.20
+MIN_DC10_ATR = 0.15
+MIN_SLOPE_ATR = 0.08
 
 # Indicator parameters
 EMA_FAST_PERIOD = 9
@@ -106,10 +108,10 @@ LOSS_COOLDOWN_SECONDS = 1800
 SERVER_503_COOLDOWN_SECONDS = 1800
 MAX_SESSION_LOSSES = 2
 
-API_CONNECT_TIMEOUT = 4
-API_READ_TIMEOUT = 10
-TELEGRAM_ATTEMPTS = 3
-TELEGRAM_TIMEOUT = (2, 5)
+API_CONNECT_TIMEOUT = 3
+API_READ_TIMEOUT = 8
+TELEGRAM_ATTEMPTS = 2
+TELEGRAM_TIMEOUT = (1.5, 3.0)
 
 USER_TZ = timezone(timedelta(hours=-5))
 
@@ -158,7 +160,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-v6/6.1",
+            "User-Agent": "RomarioPro-v6/6.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -327,15 +329,14 @@ def send_telegram_fn(message):
         finally:
             if response is not None:
                 response.close()
-        time.sleep(0.5)
+        time.sleep(0.25)
     return False
 
 
 def send_pre_signal_pair_alert(symbol, payout, entry_time_str, sec_left, direction):
     msg = (
         f"⚡ PREPARE {direction}: {format_display_pair(symbol)} ({payout:.0f}%)\n"
-        f"⏳ Ap tann fèmti bouji M1 (gate ADX + KELTNER + SWARM).\n"
-        f"Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
+        f"⏳ Antre prevwa: {entry_time_str} UTC-5 | {int(max(1, sec_left))}s rete"
     )
     return send_telegram_fn(msg)
 
@@ -362,10 +363,10 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🧭 Akò: {signal_data['agreement_tag']} ({signal_data['swarm_detail']})\n"
         f"📊 Vòt: {signal_data['passed_rules']}/{signal_data['opposing_rules']} (max kont: {MAX_OPPOSING_VOTES})\n"
         f"🧭 {vote_text}\n"
-        f"🔒 ADX14(gate): {signal_data['adx14']:.2f} | KELTNER: {signal_data['keltner_vote'] or '-'}\n"
+        f"🔒 ADX14: {signal_data['adx14']:.2f} | KELTNER: {signal_data['keltner_vote'] or '-'}\n"
         f"⚡ EMA9: {format_price(signal_data['ema9'])} | EMA21: {format_price(signal_data['ema21'])}\n"
         f"📊 POC30: {format_price(signal_data['poc30'])} | RSI14: {signal_data['rsi14']:.2f}\n"
-        f"🛑 Sesyon LOSS: {losses_now}/{MAX_SESSION_LOSSES} | Miz fiks rekòmande: $1\n"
+        f"🛑 Sesyon LOSS: {losses_now}/{MAX_SESSION_LOSSES} | Miz fiks: $1\n"
         f"🎯 Kot referans: {format_price(quote)}\n"
         f"⏭️ Next Candle: {entry_time_str} (60s | UTC-5)\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -375,17 +376,15 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
 def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
     display = format_display_pair(pair)
     if is_win:
-        msg = f"✅ WIN | {display} | {format_price(entry_price)} → {format_price(exit_price)}"
-        send_telegram_fn(msg)
+        send_telegram_fn(f"✅ WIN | {display} | {format_price(entry_price)} → {format_price(exit_price)}")
         return
     stop_now = register_loss(pair)
     with _state_lock:
         losses_now = session_losses
-    msg = (
+    send_telegram_fn(
         f"❌ LOSS | {display} | {format_price(entry_price)} → {format_price(exit_price)} "
         f"| Poz 30m | Sesyon {losses_now}/{MAX_SESSION_LOSSES}"
     )
-    send_telegram_fn(msg)
     if stop_now:
         send_telegram_fn(
             f"🛑 STOP SESYON: {MAX_SESSION_LOSSES} LOSS atenn pou jodi a. Pa antre sou kont reyèl ankò."
@@ -644,7 +643,7 @@ def calculate_psar(candles, step=0.02, max_af=0.2):
     return None
 
 
-def evaluate_global_and_swarm(direction, candles, ema9, ema21, keltner_mid, keltner_vote, atr, adx):
+def evaluate_global_and_swarm(direction, candles, ema9, ema21, keltner_vote, atr, adx):
     closes = [c["close"] for c in candles]
     ema20_s = calculate_ema_series(closes, EMA20_PERIOD)
     atr14 = calculate_atr_last(candles, SWARM_ATR_PERIOD)
@@ -653,32 +652,35 @@ def evaluate_global_and_swarm(direction, candles, ema9, ema21, keltner_mid, kelt
 
     ema20 = ema20_s[-1]
     close_now = closes[-1]
-    close_10 = closes[-11]
-    dc10_atr = (close_now - close_10) / atr14
-    slope_atr = (closes[-1] - closes[-6]) / atr14
+    dc10_atr = (close_now - closes[-11]) / atr14
+    slope_atr = (close_now - closes[-6]) / atr14
+
+    last = candles[-1]
+    directional_move_atr = ((last["close"] - last["open"]) / atr14) if direction == "CALL" else ((last["open"] - last["close"]) / atr14)
+    ema9_gap_atr = abs(close_now - ema9) / atr14
 
     if direction == "CALL":
         ema_ok = ema9 > ema21
         ema20_ok = close_now > ema20
-        dc10_ok = dc10_atr >= MIN_DC10_ATR
-        slope_ok = slope_atr >= MIN_SLOPE_ATR
+        mom_ok = (dc10_atr >= MIN_DC10_ATR) and (slope_atr >= MIN_SLOPE_ATR)
     else:
         ema_ok = ema9 < ema21
         ema20_ok = close_now < ema20
-        dc10_ok = dc10_atr <= -MIN_DC10_ATR
-        slope_ok = slope_atr <= -MIN_SLOPE_ATR
+        mom_ok = (dc10_atr <= -MIN_DC10_ATR) and (slope_atr <= -MIN_SLOPE_ATR)
 
-    detail = f"dC10={dc10_atr:.2f},slope={slope_atr:.2f}"
-    if not ema_ok:
-        return False, "CONFLICT", f"EMA_ALIGN|{detail}"
-    if not ema20_ok:
-        return False, "CONFLICT", f"EMA20_POS|{detail}"
+    detail = f"dC10={dc10_atr:.2f},slope={slope_atr:.2f},gap9={ema9_gap_atr:.2f}"
+    if not (ADX_MIN <= adx <= ADX_MAX):
+        return False, "CONFLICT", f"ADX|{detail}"
+    if not (ema_ok and ema20_ok):
+        return False, "CONFLICT", f"EMA|{detail}"
     if REQUIRE_KELTNER and keltner_vote != direction:
         return False, "CONFLICT", f"KELTNER|{detail}"
-    if not (dc10_ok and slope_ok):
-        return False, "CONFLICT", f"MOMENTUM|{detail}"
-    if not (ADX_MIN <= adx <= ADX_MAX):
-        return False, "CONFLICT", f"ADX_GATE|{detail}"
+    if not mom_ok:
+        return False, "CONFLICT", f"MOM|{detail}"
+    if directional_move_atr > MAX_CHASE_MOVE_ATR:
+        return False, "CHASE_BLOCK", f"MOVE={directional_move_atr:.2f}|{detail}"
+    if ema9_gap_atr > MAX_EMA9_GAP_ATR:
+        return False, "CHASE_BLOCK", f"GAP9={ema9_gap_atr:.2f}|{detail}"
     return True, "AGREED", detail
 
 
@@ -707,7 +709,6 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
     if not ema9_s or not ema21_s or len(rsi_s) < 2 or adx is None or poc30 is None or keltner is None:
         return None, "missing_indicator"
 
-    # Hard ADX regime gate (no fake voting)
     if not (ADX_MIN <= adx <= ADX_MAX):
         return None, f"ADX_GATE | adx={adx:.1f}"
 
@@ -759,12 +760,11 @@ def evaluate_candles_pullback(candles, symbol=None, next_candle_time=None, confi
         return None, f"NO_SETUP | CALL={call_votes} PUT={put_votes} ADX={adx:.1f}"
 
     gate_ok, agreement_tag, swarm_detail = evaluate_global_and_swarm(
-        direction, candles, ema9, ema21, keltner_mid, keltner_vote, atr, adx
+        direction, candles, ema9, ema21, keltner_vote, atr, adx
     )
     if REQUIRE_SWARM_GATE and not gate_ok:
         return None, f"GATE_BLOCKED | {agreement_tag} | {swarm_detail}"
 
-    # Anti-spike & anti-wick reversal gates
     ext_atr = abs(last["close"] - keltner_mid) / atr
     body_atr = abs(last["close"] - last["open"]) / atr
     total_range = max(last["high"] - last["low"], 1e-9)
@@ -819,19 +819,6 @@ def get_eligible_symbols():
             eligible.append({"symbol": symbol, "payout": payout})
     eligible.sort(key=lambda x: (-x["payout"], x["symbol"]))
     return eligible
-
-
-def get_live_payout(symbol):
-    if is_symbol_503_blocked(symbol):
-        return None
-    try:
-        data = api_get("/v1/symbols", params={"venue": VENUE})
-        for item in data.get("symbols", []):
-            if (item.get("symbol") or "").strip() == symbol:
-                return 0.0 if item.get("open") is False else normalize_payout(item.get("payout", 0.0))
-    except Exception as exc:
-        log(f"{symbol}: live payout check failed: {exc}")
-    return None
 
 
 def get_candles(symbol):
@@ -927,13 +914,12 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
     def emit_final_signal(sym, bar_time, quote, signal_data):
         nonlocal signals_sent, active_trade, locked_order
-        live_payout = get_live_payout(sym)
-        if live_payout is None or live_payout < MIN_PAYOUT:
+        live_payout = payout_map.get(sym, MIN_PAYOUT)
+        if live_payout < MIN_PAYOUT:
             if locked_order and locked_order["symbol"] == sym:
                 send_cancelled_pair_alert(sym, locked_order["direction"])
                 locked_order = None
             return False
-        payout_map[sym] = live_payout
         entry_ts = compute_entry_timestamp(bar_time)
         allowed, _ = can_send_signal(sym, entry_ts, commit=False)
         if not allowed:
