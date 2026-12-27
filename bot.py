@@ -5,10 +5,15 @@ import numpy as np
 import pandas as pd
 
 # ==============================================================================
-# 1. PARAMÈT KONFIGIRASYON (RANPLI TOKEN AK CHAT_ID OU)
+# 1. PARAMÈT KONFIGIRASYON (DEVLOPÈ A METE TOKEN AK CHAT_ID OU ISIT LA)
 # ==============================================================================
 TELEGRAM_TOKEN = "METE_TELEGRAM_BOT_TOKEN_OU_LA"
 CHAT_ID        = "METE_TELEGRAM_CHAT_ID_OU_LA"
+
+# Mete URL & Headers OTCharts ou te genyen nan ansyen bot.py la isit la:
+OTCHARTS_SYMBOLS_URL = "METE_URL_SYMBOLS_OTCHARTS_OU_LA"
+OTCHARTS_CANDLES_URL = "METE_URL_CANDLES_OTCHARTS_OU_LA"
+OTCHARTS_HEADERS     = {"User-Agent": "Mozilla/5.0"}
 
 MIN_PAYOUT     = 88        # Aksepte tout pè >= 88% payout
 SCAN_INTERVAL  = 2.0       # Tcheke bouji yo chak 2 segonn
@@ -157,13 +162,32 @@ def analyze_price_action_30(df, pair, payout, next_candle_str):
     return None, None
 
 # ==============================================================================
-# 4. KONEKSYON OTCHARTS (DEVLOPÈ A KONEKTE 2 FONKSYON API LI YO LA A)
+# 4. KONEKSYON OTCHARTS (KONEKTE REKÈT HTTP/WS OTCHARTS LA ISIT LA)
 # ==============================================================================
 def fetch_otcharts_symbols_from_api():
-    raise NotImplementedError("Konekte fonksyon symbol list OTCharts ou a isit la")
+    resp = requests.get(OTCHARTS_SYMBOLS_URL, headers=OTCHARTS_HEADERS, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    # Ajiste kle JSON yo si API a rele yo 'symbol'/'name' oswa 'profit'/'payout'
+    result = []
+    items = data if isinstance(data, list) else data.get("data", data.get("symbols", []))
+    for item in items:
+        pair = item.get("pair") or item.get("symbol") or item.get("name")
+        payout = float(item.get("payout") or item.get("profit") or 0)
+        if pair and "_otc" in pair:
+            result.append({"pair": pair, "payout": payout})
+    return result
 
 def fetch_otcharts_candles_from_api(pair, count=40):
-    raise NotImplementedError("Konekte fonksyon bouji M1 OTCharts ou a isit la")
+    params = {"pair": pair, "tf": 60, "count": count}
+    resp = requests.get(OTCHARTS_CANDLES_URL, params=params, headers=OTCHARTS_HEADERS, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    candles = data if isinstance(data, list) else data.get("data", data.get("candles", []))
+    df = pd.DataFrame(candles)
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df.dropna(subset=["open", "high", "low", "close"]).tail(count).reset_index(drop=True)
 
 # ==============================================================================
 # 5. BOUK PRENSIPAL SCANNER OTOMATIK LA
@@ -197,34 +221,3 @@ def run_scanner():
                 print(f"[SCAN] Monitoring: {[x['pair'] for x in active_batch]}")
 
             utc_now = datetime.datetime.now(datetime.timezone.utc)
-            est_now = utc_now - datetime.timedelta(hours=5)
-            seconds_left = 60 - est_now.second
-            next_candle_dt = (est_now + datetime.timedelta(seconds=seconds_left)).replace(second=0, microsecond=0)
-            next_candle_str = next_candle_dt.strftime("%I:%M:%S %p")
-            candle_key = next_candle_dt.strftime("%Y-%m-%d %H:%M")
-
-            if 8 <= seconds_left <= 11:
-                for item in active_batch:
-                    pair = item["pair"]
-                    payout = item["payout"]
-
-                    if sent_candles.get(pair) == candle_key:
-                        continue
-
-                    df = fetch_otcharts_candles_from_api(pair, count=40)
-                    direction, msg = analyze_price_action_30(df, pair, payout, next_candle_str)
-
-                    if direction and msg:
-                        sent_candles[pair] = candle_key
-                        send_telegram(msg)
-                        print(f"[SIGNAL SENT] {pair} -> {direction} @ {next_candle_str}")
-
-                    time.sleep(0.35)
-
-            time.sleep(SCAN_INTERVAL)
-
-        except Exception as e:
-            print(f"[LOOP ERROR] {e}")
-            time.sleep(10)
-
-run_scanner()
