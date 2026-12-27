@@ -28,7 +28,7 @@ EXPIRATION = 60
 MIN_PAYOUT = 88.0
 SIGNAL_SECONDS_LEFT = 10.0   # Voye siyal la dirèkteman a <= 10s rete (san PREPARE)
 
-BATCH_SECONDS = 120          # Eskane chak gwoup 5 pè pandan 2 minit konplè
+BATCH_SECONDS = 90          # Eskane chak gwoup 5 pè pandan 2 minit konplè
 RESCAN_INTERVAL = BATCH_SECONDS
 BATCH_SKIP_SECONDS = 360     # 6 minit repo si yon pè fè 2 batch san siyal
 
