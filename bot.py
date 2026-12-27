@@ -42,8 +42,8 @@ SIGNAL_SECONDS_MIN = 8
 SIGNAL_SECONDS_MAX = 10
 
 # Pure price-action decision thresholds.
-MIN_DIRECTION_SCORE = 6
-MIN_SCORE_MARGIN = 2
+MIN_DIRECTION_SCORE = 8
+MIN_SCORE_MARGIN = 0
 SR_LOOKBACK = 10
 SR_PROXIMITY = 0.18  # fraction of recent 10-candle average range
 
