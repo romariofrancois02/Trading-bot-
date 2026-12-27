@@ -13,8 +13,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — PRICE ACTION PULLBACK (ALL MARKETS)
-# PLAN LIMIT: MAX 5 STREAM PAIRS | FULL 32-PAIR SCAN
+# ROMARIO PRO — PRICE ACTION PULLBACK (SAFE & FIXED)
+# PLAN LIMIT: MAX 5 STREAM PAIRS | FULL OTC SCAN
 # ANTI-OVEREXTENSION (4 CANDLES) | NO BREAKOUT
 # BATCH 120s | 10s SIGNAL ONLY | M1 | 60s EXPIRY | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
@@ -45,7 +45,6 @@ MIN_CANDLES = 25
 LOSS_COOLDOWN_SECONDS = 3600        # 60 minit apre 1 LOSS sou menm pè a
 SERVER_503_COOLDOWN_SECONDS = 300   # 5 minit si sèvè a bay 503
 
-# Tout mache debloke — pa gen blacklist fiks
 EXOTIC_BLACKLIST = set()
 
 API_CONNECT_TIMEOUT = 4
@@ -107,7 +106,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-PAPullback-Stream5/4.1",
+            "User-Agent": "RomarioPro-PAPullback-Safe/4.3",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -322,108 +321,108 @@ def evaluate_price_action(candles_or_df, pair, payout, next_candle_str):
     if not required.issubset(df.columns):
         return None, None, 0.0
 
-    w15     = df.iloc[-16:-1]   # 15 dènye bouji ki fèmen
-    last5   = df.iloc[-6:-1]    # 5 dènye bouji ki fèmen
-    last4   = df.iloc[-4:]      # 4 dènye bouji (enkli bouji aktyèl la)
-    c_prev1 = df.iloc[-2]
-    c_curr  = df.iloc[-1]       # Bouji aktyèl la (a 10s rete)
+    try:
+        w15 = df.iloc[-16:-1]
+        last5 = df.iloc[-6:-1]
+        last4 = df.iloc[-4:]
+        c_prev1 = df.iloc[-2]
+        c_curr = df.iloc[-1]
 
-    price = float(c_curr["close"])
+        price = float(c_curr["close"])
+        if not np.isfinite(price):
+            return None, None, 0.0
 
-    # 1. ANTI-OVEREXTENSION: Bloke si gen 4 bouji menm koulè youn apre lòt
-    all_green_4 = bool((last4["close"] > last4["open"]).all())
-    all_red_4 = bool((last4["close"] < last4["open"]).all())
-    if all_green_4 or all_red_4:
+        # 1. ANTI-OVEREXTENSION: Bloke si gen 4 bouji menm koulè youn apre lòt
+        all_green_4 = bool((last4["close"] > last4["open"]).all())
+        all_red_4 = bool((last4["close"] < last4["open"]).all())
+        if all_green_4 or all_red_4:
+            return None, None, 0.0
+
+        # 2. Estrikti 15 Bouji (Premye 7 vs Dènye 8)
+        part1 = w15.iloc[:7]
+        part2 = w15.iloc[7:]
+        hh = float(part2["high"].max()) > float(part1["high"].max())
+        hl = float(part2["low"].min()) > float(part1["low"].min())
+        lh = float(part2["high"].max()) < float(part1["high"].max())
+        ll = float(part2["low"].min()) < float(part1["low"].min())
+
+        # 3. Nivo Sipò & Rezistans (Espas Lib)
+        box = df.iloc[-13:-3]
+        res_local = float(box["high"].max())
+        sup_local = float(box["low"].min())
+        macro_res = float(df.iloc[-25:-1]["high"].max())
+        macro_sup = float(df.iloc[-25:-1]["low"].min())
+        macro_range = (macro_res - macro_sup) + 1e-9
+
+        # 4. Anatomi Bouji Aktyèl la (a 10s rete)
+        curr_high = float(c_curr["high"])
+        curr_low = float(c_curr["low"])
+        curr_open = float(c_curr["open"])
+        curr_range = (curr_high - curr_low) + 1e-9
+        curr_body = abs(price - curr_open)
+        body_pct = (curr_body / curr_range) * 100.0
+        top_wick_pct = ((curr_high - max(curr_open, price)) / curr_range) * 100.0
+        bot_wick_pct = ((min(curr_open, price) - curr_low) / curr_range) * 100.0
+
+        prev1_open, prev1_close = float(c_prev1["open"]), float(c_prev1["close"])
+        prev1_high, prev1_low = float(c_prev1["high"]), float(c_prev1["low"])
+        last5_close_mean = float(last5["close"].mean())
+
+        # --- CALL: SÈLMAN REJÈ PULLBACK HAUSSIER ---
+        last5_not_falling = (price > last5_close_mean) and (price > prev1_low)
+        is_bullish = (hh and hl) and last5_not_falling
+
+        if is_bullish:
+            clean_bull = (price > curr_open) and (body_pct >= 62.0) and (top_wick_pct <= 15.0)
+            room_ratio_up = (macro_res - price) / macro_range
+            has_room_up = room_ratio_up > 0.15
+            pullback_up = (prev1_close < prev1_open) and (price > prev1_high)
+
+            if clean_bull and has_room_up and pullback_up:
+                score = round(min(100.0, body_pct * 0.5 + room_ratio_up * 40.0 + payout * 0.1), 2)
+                msg = (
+                    f"🤖 ROMARIO PRO — PRICE ACTION PULLBACK 💎\n"
+                    f"🟢 CALL | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
+                    f"⭐ Nòt Siyal: {score:.1f}/100 (Pi Bon Kalite)\n"
+                    f"📊 Estrikti 15 Bouji: Haussier (HH + HL + Last5 OK)\n"
+                    f"🧱 Nivo Kle: Rezistans {res_local:.5f} | Sipò {sup_local:.5f}\n"
+                    f"🕯️ Konfigirasyon: Rejè Pullback & Kontinyasyon\n"
+                    f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anwo {top_wick_pct:.0f}%\n"
+                    f"🎯 Kot Referans: {price:.5f}\n"
+                    f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
+                    f"⚠️ Analiz teknik Price Action, pa garanti WIN."
+                )
+                return "CALL", msg, score
+
+        # --- PUT: SÈLMAN REJÈ PULLBACK BAISSIER ---
+        last5_not_rising = (price < last5_close_mean) and (price < prev1_high)
+        is_bearish = (lh and ll) and last5_not_rising
+
+        if is_bearish:
+            clean_bear = (price < curr_open) and (body_pct >= 62.0) and (bot_wick_pct <= 15.0)
+            room_ratio_down = (price - macro_sup) / macro_range
+            has_room_down = room_ratio_down > 0.15
+            pullback_down = (prev1_close > prev1_open) and (price < prev1_low)
+
+            if clean_bear and has_room_down and pullback_down:
+                score = round(min(100.0, body_pct * 0.5 + room_ratio_down * 40.0 + payout * 0.1), 2)
+                msg = (
+                    f"🤖 ROMARIO PRO — PRICE ACTION PULLBACK 💎\n"
+                    f"🔴 PUT | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
+                    f"⭐ Nòt Siyal: {score:.1f}/100 (Pi Bon Kalite)\n"
+                    f"📊 Estrikti 15 Bouji: Baissier (LH + LL + Last5 OK)\n"
+                    f"🧱 Nivo Kle: Sipò {sup_local:.5f} | Rezistans {res_local:.5f}\n"
+                    f"🕯️ Konfigirasyon: Rejè Pullback & Kontinyasyon\n"
+                    f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anba {bot_wick_pct:.0f}%\n"
+                    f"🎯 Kot Referans: {price:.5f}\n"
+                    f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
+                    f"⚠️ Analiz teknik Price Action, pa garanti WIN."
+                )
+                return "PUT", msg, score
+    except Exception:
         return None, None, 0.0
 
-    # 2. Estrikti 15 Bouji (Premye 7 vs Dènye 8)
-    part1 = w15.iloc[:7]
-    part2 = w15.iloc[7:]
-    hh = float(part2["high"].max()) > float(part1["high"].max())
-    hl = float(part2["low"].min()) > float(part1["low"].min())
-    lh = float(part2["high"].max()) < float(part1["high"].max())
-    ll = float(part2["low"].min()) < float(part1["low"].min())
-
-    # 3. Nivo Sipò & Rezistans (Espas Lib)
-    box = df.iloc[-13:-3]
-    res_local = float(box["high"].max())
-    sup_local = float(box["low"].min())
-    macro_res = float(df.iloc[-25:-1]["high"].max())
-    macro_sup = float(df.iloc[-25:-1]["low"].min())
-    macro_range = (macro_res - macro_sup) + 1e-9
-
-    # 4. Anatomi Bouji Aktyèl la (a 10s rete)
-    curr_high = float(c_curr["high"])
-    curr_low = float(c_curr["low"])
-    curr_open = float(c_curr["open"])
-    curr_range = (curr_high - curr_low) + 1e-9
-    curr_body = abs(price - curr_open)
-    body_pct = (curr_body / curr_range) * 100.0
-    top_wick_pct = ((curr_high - max(curr_open, price)) / curr_range) * 100.0
-    bot_wick_pct = ((min(curr_open, price) - curr_low) / curr_range) * 100.0
-
-    prev1_open, prev1_close = float(c_prev1["open"]), float(c_prev1["close"])
-    prev1_high, prev1_low = float(c_prev1["high"]), float(c_prev1["low"])
-    last5_close_mean = float(last5["close"].mean())
-
-    # --- CALL: SÈLMAN REJÈ PULLBACK HAUSSIER ---
-    last5_not_falling = (price > last5_close_mean) and (price > prev1_low)
-    is_bullish = (hh and hl) and last5_not_falling
-
-    if is_bullish:
-        clean_bull = (price > curr_open) and (body_pct >= 62.0) and (top_wick_pct <= 15.0)
-        room_ratio_up = (macro_res - price) / macro_range
-        has_room_up = room_ratio_up > 0.15
-        pullback_up = (prev1_close < prev1_open) and (price > prev1_high)
-
-        if clean_bull and has_room_up and pullback_up:
-            score = round(min(100.0, body_pct * 0.5 + room_ratio_up * 40.0 + payout * 0.1), 2)
-            msg = (
-                f"🤖 ROMARIO PRO — PRICE ACTION PULLBACK 💎\n"
-                f"🟢 CALL | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-                f"⭐ Nòt Siyal: {score:.1f}/100 (Pi Bon Kalite)\n"
-                f"📊 Estrikti 15 Bouji: Haussier (HH + HL + Last5 OK)\n"
-                f"🧱 Nivo Kle: Rezistans {res_local:.5f} | Sipò {sup_local:.5f}\n"
-                f"🕯️ Konfigirasyon: Rejè Pullback & Kontinyasyon\n"
-                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anwo {top_wick_pct:.0f}%\n"
-                f"🎯 Kot Referans: {price:.5f}\n"
-                f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
-                f"⚠️ Analiz teknik Price Action, pa garanti WIN."
-            )
-            return "CALL", msg, score
-
-    # --- PUT: SÈLMAN REJÈ PULLBACK BAISSIER ---
-    last5_not_rising = (price < last5_close_mean) and (price < prev1_high)
-    is_bearish = (lh and ll) and last5_not_rising
-
-    if is_bearish:
-        clean_bear = (price < curr_open) and (body_pct >= 62.0) and (bot_wick_pct <= 15.0)
-        room_ratio_down = (price - macro_sup) / macro_range
-        has_room_down = room_ratio_down > 0.15
-        pullback_down = (prev1_close > prev1_open) and (price < prev1_low)
-
-        if clean_bear and has_room_down and pullback_down:
-            score = round(min(100.0, body_pct * 0.5 + room_ratio_down * 40.0 + payout * 0.1), 2)
-            msg = (
-                f"🤖 ROMARIO PRO — PRICE ACTION PULLBACK 💎\n"
-                f"🔴 PUT | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-                f"⭐ Nòt Siyal: {score:.1f}/100 (Pi Bon Kalite)\n"
-                f"📊 Estrikti 15 Bouji: Baissier (LH + LL + Last5 OK)\n"
-                f"🧱 Nivo Kle: Sipò {sup_local:.5f} | Rezistans {res_local:.5f}\n"
-                f"🕯️ Konfigirasyon: Rejè Pullback & Kontinyasyon\n"
-                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anba {bot_wick_pct:.0f}%\n"
-                f"🎯 Kot Referans: {price:.5f}\n"
-                f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
-                f"⚠️ Analiz teknik Price Action, pa garanti WIN."
-            )
-            return "PUT", msg, score
-
     return None, None, 0.0
-
-
-def analyze_pro_price_action(df, pair, payout, next_candle_str):
-    direction, msg, _ = evaluate_price_action(df, pair, payout, next_candle_str)
-    return direction, msg
 
 
 def score_setup_quality(candles, payout=MIN_PAYOUT):
@@ -529,7 +528,7 @@ def download_all_histories(eligible):
         enriched["setup_score"] = score_setup_quality(candles, item["payout"]) if candles else 0.0
         return enriched, candles
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {pool.submit(fetch, item): item for item in eligible}
         for future in as_completed(futures):
             try:
@@ -556,7 +555,7 @@ def refresh_ranked_pairs(eligible, histories):
         row["setup_score"] = score_setup_quality(candles, item["payout"])
         return sym, candles, row
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {pool.submit(fetch, item): item for item in eligible}
         for future in as_completed(futures):
             try:
@@ -585,7 +584,11 @@ def select_best_batch(ranked, limit, rotation_idx):
         return [], rotation_idx
 
     now = time.time()
-    eligible_pool = [x for x in ranked if now >= pair_cooldown.get(x["symbol"], 0.0)]
+    eligible_pool = [
+        x for x in ranked
+        if now >= pair_cooldown.get(x["symbol"], 0.0)
+        and not is_symbol_503_blocked(x["symbol"])
+    ]
     pool = eligible_pool if eligible_pool else ranked
 
     top_count = min(limit, 2)
@@ -822,7 +825,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                         log(f"{symbol}: BEST SENT {direction} (score={score:.1f}) at {seconds_left:.1f}s left -> {entry_str}")
 
     finally:
-        response.close()
+        if response is not None:
+            response.close()
 
     return "stop" if signals_sent >= MAX_SIGNALS_PER_RUN else "reconnect"
 
@@ -894,6 +898,8 @@ def main():
                 refreshed = refresh_ranked_pairs(eligible, histories)
                 if refreshed:
                     ranked = refreshed
+                    top3_str = ", ".join(f"{x['symbol']}({x['setup_score']})" for x in ranked[:3])
+                    log(f"Top 3 markets: {top3_str}")
                 active_limit = min(MAX_STREAM_PAIRS, len(ranked))
                 current_batch, rotation_idx = select_best_batch(ranked, active_limit, rotation_idx)
                 current_bars.clear()
