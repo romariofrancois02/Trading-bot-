@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 # =====================================================
 # ROMARIO PRO — PRICE ACTION EXPERT (15 CANDLES)
 # NO PREPARE / NO CANCEL — SIGNAL AT 10s LEFT
+# BATCH ROTATION (120s) + ANTI-STALL COOLDOWN
 # M1 | EXPIRATION 60s | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
@@ -27,12 +28,15 @@ EXPIRATION = 60
 MIN_PAYOUT = 88.0
 SIGNAL_SECONDS_LEFT = 10.0   # Voye siyal la dirèkteman a <= 10s rete (san PREPARE)
 
+BATCH_SECONDS = 120          # Eskane chak gwoup 5 pè pandan 2 minit konplè
+RESCAN_INTERVAL = BATCH_SECONDS
+BATCH_SKIP_SECONDS = 360     # 6 minit repo si yon pè fè 2 batch san siyal
+
 MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 60
 MIN_CANDLES = 26
@@ -72,6 +76,8 @@ _state_lock = threading.Lock()
 sent_candles = {}
 pair_cooldown = {}
 symbol_503_until = {}
+pair_no_signal_count = {}
+pair_skip_until = {}
 
 last_scan_time = time.time()
 
@@ -188,6 +194,46 @@ def register_loss(pair):
     """Pòz 60 minit apre 1 LOSS sou menm pè a."""
     with _state_lock:
         pair_cooldown[pair] = time.time() + LOSS_COOLDOWN_SECONDS
+
+
+def penalize_unused_pairs(monitored_symbols, signaled_symbol=None):
+    now = time.time()
+    with _state_lock:
+        for sym in monitored_symbols:
+            if sym == signaled_symbol:
+                pair_no_signal_count[sym] = 0
+                pair_skip_until.pop(sym, None)
+                continue
+            count = pair_no_signal_count.get(sym, 0) + 1
+            pair_no_signal_count[sym] = count
+            if count >= 2:
+                pair_skip_until[sym] = now + BATCH_SKIP_SECONDS
+                pair_no_signal_count[sym] = 0
+
+
+def select_next_batch(ranked, limit, rotation_idx):
+    now = time.time()
+    if not ranked:
+        return [], rotation_idx
+
+    with _state_lock:
+        skipped = [x["symbol"] for x in ranked if now < pair_skip_until.get(x["symbol"], 0.0)]
+        available = [
+            x for x in ranked
+            if now >= pair_skip_until.get(x["symbol"], 0.0)
+            and now >= pair_cooldown.get(x["symbol"], 0.0)
+        ]
+
+    pool = available if available else ranked
+    n = len(pool)
+    start = rotation_idx % n
+    batch = [pool[(start + i) % n] for i in range(min(limit, n))]
+    next_idx = (start + len(batch)) % n
+
+    if skipped:
+        log(f"Skipped ({len(skipped)} in cooldown): " + ", ".join(skipped[:8]))
+
+    return batch, next_idx
 
 
 # =====================================================
@@ -415,7 +461,7 @@ def score_setup_quality(candles, payout=MIN_PAYOUT):
     if direction:
         return 100.0
     w15 = candles[-15:]
-    rng = max(c["high"] - c["low"] for c in w15) - min(c["low"] for c in w15)
+    rng = max(c["high"] for c in w15) - min(c["low"] for c in w15)
     return round(min(90.0, rng * 10000.0), 2)
 
 
@@ -574,6 +620,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         return "rescan"
 
     payout_map = {x["symbol"]: x["payout"] for x in monitored}
+    batch_started_at = time.time()
+    emitted_bar_times = {}
 
     response = api_get(
         "/v1/stream",
@@ -587,7 +635,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     active_trade = None
     event_name = ""
 
-    log("Stream monitoring (10s signal, NO PREPARE): " + ", ".join(symbols))
+    log(f"Stream monitoring ({BATCH_SECONDS}s batch, 10s signal, NO PREPARE): " + ", ".join(symbols))
 
     try:
         for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
@@ -600,7 +648,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             if signals_sent >= MAX_SIGNALS_PER_RUN and active_trade is None:
                 return "stop"
 
-            if active_trade is None and time.time() - last_scan_time >= RESCAN_INTERVAL:
+            if active_trade is None and (time.time() - batch_started_at) >= BATCH_SECONDS:
                 return "rescan"
 
             if active_trade is None and now >= deadline:
@@ -710,7 +758,10 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             entry_ts = compute_entry_timestamp(current["time"])
             payout = payout_map.get(symbol, 0.0)
 
-            if 0.0 <= seconds_left <= SIGNAL_SECONDS_LEFT and not current.get("signal_emitted"):
+            if (
+                0.0 <= seconds_left <= SIGNAL_SECONDS_LEFT
+                and emitted_bar_times.get(symbol) != current["time"]
+            ):
                 if not is_pair_ready(symbol, payout, entry_ts):
                     continue
 
@@ -724,10 +775,11 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
                 direction, msg = analyze_pro_price_action(window, symbol, live_payout, entry_str)
                 if direction and msg:
-                    current["signal_emitted"] = True
+                    emitted_bar_times[symbol] = current["time"]
                     if send_telegram_fn(msg):
                         mark_sent(symbol, entry_ts)
                         signals_sent += 1
+                        penalize_unused_pairs(symbols, signaled_symbol=symbol)
                         active_trade = {
                             "symbol": symbol,
                             "payout": live_payout,
@@ -765,7 +817,10 @@ def fetch_eligible_with_retry(deadline):
 def main():
     global last_scan_time
 
-    log(f"{VERSION} starting | M1 | expiry 60s | signal <= {SIGNAL_SECONDS_LEFT:.0f}s | min payout {MIN_PAYOUT:.0f}%")
+    log(
+        f"{VERSION} starting | M1 | expiry 60s | batch {BATCH_SECONDS}s | "
+        f"signal <= {SIGNAL_SECONDS_LEFT:.0f}s | min payout {MIN_PAYOUT:.0f}%"
+    )
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
@@ -788,27 +843,33 @@ def main():
         log("No usable candle history available")
         sys.exit(0)
 
+    batch_rotation_idx = 0
     active_limit = min(MAX_STREAM_PAIRS, len(ranked))
     current_bars = {}
     reconnects = 0
     last_scan_time = time.time()
 
-    log("Selected: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in ranked[:active_limit]))
+    current_batch, batch_rotation_idx = select_next_batch(ranked, active_limit, batch_rotation_idx)
+    log("Selected: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in current_batch))
 
     while datetime.now(USER_TZ).timestamp() < deadline:
         try:
-            status = run_live_stream(ranked[:active_limit], histories, current_bars, deadline)
+            monitored_syms = [x["symbol"] for x in current_batch]
+            status = run_live_stream(current_batch, histories, current_bars, deadline)
 
             if status == "stop":
                 break
 
             if status == "rescan":
-                log("Refreshing pair ranking...")
+                penalize_unused_pairs(monitored_syms)
+                log("Refreshing pair ranking & rotating batch...")
                 refreshed = refresh_ranked_pairs(eligible, histories)
                 if refreshed:
                     ranked = refreshed
-                    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
-                    current_bars.clear()
+                active_limit = min(MAX_STREAM_PAIRS, len(ranked))
+                current_batch, batch_rotation_idx = select_next_batch(ranked, active_limit, batch_rotation_idx)
+                current_bars.clear()
+                log("Next batch: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in current_batch))
                 last_scan_time = time.time()
                 continue
 
