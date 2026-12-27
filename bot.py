@@ -5,7 +5,6 @@ import time
 import logging
 import threading
 import requests
-import numpy as np
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
@@ -58,16 +57,26 @@ def norm_ts(ts):
 def get_session():
     if not hasattr(_local, "s"):
         _local.s = requests.Session()
-        _local.s.headers.update({"Authorization": f"Bearer {API_KEY}", "Accept": "application/json"})
+        _local.s.headers.update({
+            "Authorization": f"Bearer {API_KEY}",
+            "Accept": "application/json",
+        })
     return _local.s
 
 
 def api_get(path, params=None, stream=False):
     url = BASE_URL + path
+    headers = {"Accept": "text/event-stream"} if stream else None
     for attempt in range(1, 3):
         r = None
         try:
-            r = get_session().get(url, params=params, timeout=(5, None if stream else 10), stream=stream)
+            r = get_session().get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=(5, None if stream else 10),
+                stream=stream,
+            )
             if r.status_code == 429:
                 w = max(40, int(float(r.headers.get("Retry-After", 40))))
                 r.close()
@@ -88,9 +97,15 @@ def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Telegram credentials missing")
         return False
-    url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
-        r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": str(text)}, timeout=6)
+        r = requests.post(
+            url,
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": str(text)},
+            timeout=6,
+        )
+        if not r.ok:
+            log(f"Telegram HTTP {r.status_code}: {r.text[:200]}")
         return r.ok
     except Exception as e:
         log(f"Telegram error: {e}")
@@ -136,7 +151,10 @@ def get_eligible_symbols():
 
 
 def get_candles(sym):
-    data = api_get("/v1/candles", params={"venue": VENUE, "symbol": sym, "tf": TIMEFRAME, "limit": CANDLE_LIMIT})
+    data = api_get(
+        "/v1/candles",
+        params={"venue": VENUE, "symbol": sym, "tf": TIMEFRAME, "limit": CANDLE_LIMIT},
+    )
     rows = []
     for c in data.get("candles", []):
         try:
@@ -145,7 +163,7 @@ def get_candles(sym):
                 "open": float(c["open"]),
                 "high": float(c["high"]),
                 "low": float(c["low"]),
-                "close": float(c["close"])
+                "close": float(c["close"]),
             })
         except Exception:
             continue
@@ -241,13 +259,86 @@ def evaluate_price_action(candles, pair, payout, entry_str):
     return None, None, 0.0
 
 
+def upsert_tick(series, sym, ts, price):
+    bucket = (ts // TIMEFRAME) * TIMEFRAME
+    arr = series.setdefault(sym, [])
+    if not arr or arr[-1]["time"] < bucket:
+        arr.append({
+            "time": bucket,
+            "open": price,
+            "high": price,
+            "low": price,
+            "close": price,
+        })
+        if len(arr) > CANDLE_LIMIT:
+            del arr[:-CANDLE_LIMIT]
+    elif arr[-1]["time"] == bucket:
+        c = arr[-1]
+        c["high"] = max(c["high"], price)
+        c["low"] = min(c["low"], price)
+        c["close"] = price
+    return bucket
+
+
+def stream_batch(syms, pmap, series, batch_end):
+    params = {"venue": VENUE, "symbols": ",".join(syms), "tf": TIMEFRAME}
+    resp = None
+    try:
+        resp = api_get("/v1/stream", params=params, stream=True)
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            now_ts = time.time()
+            if now_ts >= batch_end:
+                break
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            payload = raw_line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                ev = json.loads(payload)
+            except Exception:
+                continue
+
+            sym = (ev.get("symbol") or "").strip()
+            if sym not in pmap:
+                continue
+            raw_price = ev.get("price", ev.get("close"))
+            if raw_price is None:
+                continue
+            price = float(raw_price)
+            ts = norm_ts(ev.get("time") or now_ts)
+
+            bucket = upsert_tick(series, sym, ts, price)
+            secs_left = (bucket + TIMEFRAME) - now_ts
+            if 0 < secs_left <= SIGNAL_SECONDS_LEFT:
+                if sent_candles.get(sym) == bucket:
+                    continue
+                candles = series.get(sym, [])
+                if len(candles) < MIN_CANDLES:
+                    continue
+                next_dt = datetime.fromtimestamp(bucket + TIMEFRAME, tz=USER_TZ)
+                entry_str = next_dt.strftime("%H:%M:%S")
+                sig, msg, sc = evaluate_price_action(candles, sym, pmap[sym], entry_str)
+                if sig:
+                    sent_candles[sym] = bucket
+                    log(f"Signal {sig} {sym} score={sc}")
+                    send_telegram(msg)
+    except RateLimitError:
+        raise
+    except Exception as e:
+        log(f"Stream error: {e}")
+    finally:
+        if resp is not None:
+            resp.close()
+
+
 def main():
     if not API_KEY:
         log("OTCHARTS_API_KEY missing")
         sys.exit(1)
 
-    log(f"{VERSION} starting | M1 | 60s | 10s alert")
-    deadline = datetime.now(USER_TZ).timestamp() + MAX_WAIT_SECONDS
+    log(f"{VERSION} starting | M1 | {EXPIRATION}s | {SIGNAL_SECONDS_LEFT}s alert")
+    deadline = time.time() + MAX_WAIT_SECONDS
 
     while True:
         try:
@@ -274,8 +365,9 @@ def main():
         return
 
     rot = 0
-    bars = {}
-    while datetime.now(USER_TZ).timestamp() < deadline:
+    bars = {k: list(v) for k, v in histories.items()}
+
+    while time.time() < deadline:
         now = time.time()
         avail = [x for x in ranked if now >= pair_cooldown.get(x["symbol"], 0)]
         if not avail:
@@ -286,5 +378,17 @@ def main():
         rot = (rot + len(batch)) % len(avail)
         syms = [x["symbol"] for x in batch]
         pmap = {x["symbol"]: x["payout"] for x in batch}
-        batch_end = time.time() + BATCH_SECONDS
-        emitted = {}
+        batch_end = min(deadline, time.time() + BATCH_SECONDS)
+
+        try:
+            stream_batch(syms, pmap, bars, batch_end)
+        except RateLimitError as e:
+            log(f"Stream rate limit; sleeping {e.wait}s")
+            time.sleep(e.wait)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("Stopped by user")
