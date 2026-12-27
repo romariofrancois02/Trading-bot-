@@ -13,8 +13,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — PRICE ACTION PULLBACK (SAFE & FIXED)
+# ROMARIO PRO — PRICE ACTION PULLBACK (COMPLETE)
 # PLAN LIMIT: MAX 5 STREAM PAIRS | FULL OTC SCAN
+# SYMBOLS CACHE (120s) + 429 BACKOFF | LOW WORKER LOAD
 # ANTI-OVEREXTENSION (4 CANDLES) | NO BREAKOUT
 # BATCH 120s | 10s SIGNAL ONLY | M1 | 60s EXPIRY | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
@@ -41,6 +42,9 @@ MAX_RECONNECTS = 5
 
 CANDLE_LIMIT = 60
 MIN_CANDLES = 25
+
+SYMBOLS_CACHE_TTL = 120.0
+HISTORY_WORKERS = 3
 
 LOSS_COOLDOWN_SECONDS = 3600        # 60 minit apre 1 LOSS sou menm pè a
 SERVER_503_COOLDOWN_SECONDS = 300   # 5 minit si sèvè a bay 503
@@ -70,6 +74,7 @@ _state_lock = threading.Lock()
 sent_candles = {}
 pair_cooldown = {}
 symbol_503_until = {}
+_symbols_cache = {"ts": 0.0, "data": []}
 
 last_scan_time = time.time()
 
@@ -106,7 +111,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-PAPullback-Safe/4.3",
+            "User-Agent": "RomarioPro-PAPullback-Complete/4.4",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -447,15 +452,29 @@ def score_setup_quality(candles, payout=MIN_PAYOUT):
 
 
 # =====================================================
-# OTCHARTS SYMBOLS & CANDLES
+# OTCHARTS SYMBOLS & CANDLES (WITH CACHE)
 # =====================================================
 
-def get_eligible_symbols():
+def get_symbols_cached(force_refresh=False):
+    now = time.time()
+    with _state_lock:
+        if not force_refresh and _symbols_cache["data"] and (now - _symbols_cache["ts"]) < SYMBOLS_CACHE_TTL:
+            return _symbols_cache["data"]
+
     data = api_get("/v1/symbols", params={"venue": VENUE})
+    symbols = data.get("symbols", []) if isinstance(data, dict) else []
+    with _state_lock:
+        _symbols_cache["ts"] = time.time()
+        _symbols_cache["data"] = symbols
+    return symbols
+
+
+def get_eligible_symbols():
+    raw_symbols = get_symbols_cached(force_refresh=False)
     eligible = []
     seen = set()
 
-    for item in data.get("symbols", []):
+    for item in raw_symbols:
         symbol = (item.get("symbol") or "").strip()
         if not symbol or symbol in seen:
             continue
@@ -478,12 +497,14 @@ def get_live_payout(symbol):
     if is_symbol_503_blocked(symbol):
         return None
     try:
-        data = api_get("/v1/symbols", params={"venue": VENUE})
-        for item in data.get("symbols", []):
+        raw_symbols = get_symbols_cached(force_refresh=False)
+        for item in raw_symbols:
             if (item.get("symbol") or "").strip() == symbol:
                 if item.get("open") is False:
                     return 0.0
                 return normalize_payout(item.get("payout", 0.0))
+    except StreamRateLimitError:
+        return None
     except Exception as exc:
         log(f"{symbol}: live payout check failed: {exc}")
     return None
@@ -523,12 +544,13 @@ def download_all_histories(eligible):
     log(f"Scanning ALL {len(eligible)} open OTC markets with payout >= {MIN_PAYOUT:.0f}%")
 
     def fetch(item):
+        time.sleep(0.15)
         candles = get_candles(item["symbol"])
         enriched = dict(item)
         enriched["setup_score"] = score_setup_quality(candles, item["payout"]) if candles else 0.0
         return enriched, candles
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=HISTORY_WORKERS) as pool:
         futures = {pool.submit(fetch, item): item for item in eligible}
         for future in as_completed(futures):
             try:
@@ -548,6 +570,7 @@ def refresh_ranked_pairs(eligible, histories):
 
     def fetch(item):
         sym = item["symbol"]
+        time.sleep(0.15)
         candles = get_candles(sym)
         if not candles:
             return None
@@ -555,7 +578,7 @@ def refresh_ranked_pairs(eligible, histories):
         row["setup_score"] = score_setup_quality(candles, item["payout"])
         return sym, candles, row
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=HISTORY_WORKERS) as pool:
         futures = {pool.submit(fetch, item): item for item in eligible}
         for future in as_completed(futures):
             try:
@@ -836,16 +859,26 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 # =====================================================
 
 def fetch_eligible_with_retry(deadline):
+    backoff = 15.0
     while True:
         try:
             return get_eligible_symbols()
+        except StreamRateLimitError as exc:
+            remaining = deadline - datetime.now(USER_TZ).timestamp()
+            if remaining <= 3:
+                raise
+            wait = min(max(float(exc.retry_after), backoff), max(1.0, remaining - 1.0))
+            log(f"Symbols rate limited; backing off {wait:.1f}s")
+            time.sleep(wait)
+            backoff = min(90.0, backoff * 1.5)
         except Exception as exc:
             remaining = deadline - datetime.now(USER_TZ).timestamp()
             if remaining <= 3:
                 raise
-            wait = min(4.0, max(1.0, remaining - 1.0))
+            wait = min(backoff, max(1.0, remaining - 1.0))
             log(f"Symbols request failed ({exc}); retrying in {wait:.1f}s")
             time.sleep(wait)
+            backoff = min(60.0, backoff * 1.5)
 
 
 def main():
