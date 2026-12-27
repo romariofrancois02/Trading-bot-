@@ -13,13 +13,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — PRICE ACTION SCANNER (15 CANDLES)
-# BATCH 120s | ANTI-REVERSAL LAST5 | 10s SIGNAL ONLY
-# M1 | EXPIRATION 60s | OTC
+# ROMARIO PRO — PRICE ACTION PULLBACK (15 CANDLES)
+# ANTI-OVEREXTENSION (4 CANDLES) | NO BREAKOUT
+# BATCH 120s | 10s SIGNAL ONLY | M1 | 60s EXPIRY | OTC
 # Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO — PRICE ACTION SCANNER"
+VERSION = "ROMARIO PRO — PRICE ACTION PULLBACK"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -112,7 +112,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-PAScanner/2.0",
+            "User-Agent": "RomarioPro-PAPullback/3.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -306,7 +306,7 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# MOTÈ SCANNER PRICE ACTION 15 BOUJI (KORIJE & PWÒP)
+# MOTÈ PRICE ACTION PULLBACK (15 BOUJI + ANTI-OVEREXTENSION)
 # =====================================================
 
 def _to_dataframe(candles_or_df):
@@ -317,24 +317,26 @@ def _to_dataframe(candles_or_df):
     return pd.DataFrame(candles_or_df).reset_index(drop=True)
 
 
-def analyze_pro_price_action(candles_or_df, pair, payout, next_candle_str):
-    df = _to_dataframe(candles_or_df)
-    if len(df) < MIN_CANDLES:
-        return None, None
-
-    required = {"open", "high", "low", "close"}
-    if not required.issubset(df.columns):
+def analyze_pro_price_action(df, pair, payout, next_candle_str):
+    df = _to_dataframe(df)
+    if len(df) < 25:
         return None, None
 
     w15     = df.iloc[-16:-1]   # 15 dènye bouji ki fèmen
-    last5   = df.iloc[-6:-1]    # 5 dènye bouji ki fèmen (anti-viraj)
-    c_prev2 = df.iloc[-3]
+    last5   = df.iloc[-6:-1]    # 5 dènye bouji ki fèmen
+    last4   = df.iloc[-4:]      # 4 dènye bouji (enkli bouji aktyèl la)
     c_prev1 = df.iloc[-2]
     c_curr  = df.iloc[-1]       # Bouji aktyèl la (a 10s rete)
 
     price = float(c_curr["close"])
 
-    # 1. Estrikti 15 Bouji (Premye 7 vs Dènye 8)
+    # 1. ANTI-OVEREXTENSION: Bloke si gen 4 bouji menm koulè youn apre lòt
+    all_green_4 = bool((last4["close"] > last4["open"]).all())
+    all_red_4 = bool((last4["close"] < last4["open"]).all())
+    if all_green_4 or all_red_4:
+        return None, None
+
+    # 2. Estrikti 15 Bouji (Premye 7 vs Dènye 8)
     part1 = w15.iloc[:7]
     part2 = w15.iloc[7:]
     hh = float(part2["high"].max()) > float(part1["high"].max())
@@ -342,19 +344,15 @@ def analyze_pro_price_action(candles_or_df, pair, payout, next_candle_str):
     lh = float(part2["high"].max()) < float(part1["high"].max())
     ll = float(part2["low"].min()) < float(part1["low"].min())
 
-    # 2. Bwat Sipò & Rezistans Lokal (10 bouji anvan 2 dènye yo)
+    # 3. Nivo Sipò & Rezistans (Espas Lib)
     box = df.iloc[-13:-3]
     res_local = float(box["high"].max())
     sup_local = float(box["low"].min())
-    box_height = (res_local - sup_local) + 1e-9
-
-    # Gran Nivo 25 bouji (espas lib)
-    macro_slice = df.iloc[-25:-1]
-    macro_res = float(macro_slice["high"].max())
-    macro_sup = float(macro_slice["low"].min())
+    macro_res = float(df.iloc[-25:-1]["high"].max())
+    macro_sup = float(df.iloc[-25:-1]["low"].min())
     macro_range = (macro_res - macro_sup) + 1e-9
 
-    # 3. Anatomi Bouji Aktyèl la (a 10s rete)
+    # 4. Anatomi Bouji Aktyèl la (a 10s rete)
     curr_high = float(c_curr["high"])
     curr_low = float(c_curr["low"])
     curr_open = float(c_curr["open"])
@@ -364,35 +362,26 @@ def analyze_pro_price_action(candles_or_df, pair, payout, next_candle_str):
     top_wick_pct = ((curr_high - max(curr_open, price)) / curr_range) * 100.0
     bot_wick_pct = ((min(curr_open, price) - curr_low) / curr_range) * 100.0
 
-    prev2_open, prev2_close = float(c_prev2["open"]), float(c_prev2["close"])
     prev1_open, prev1_close = float(c_prev1["open"]), float(c_prev1["close"])
     prev1_high, prev1_low = float(c_prev1["high"]), float(c_prev1["low"])
-    prev2_high, prev2_low = float(c_prev2["high"]), float(c_prev2["low"])
     last5_close_mean = float(last5["close"].mean())
 
-    # --- SCAN CALL (HAUSSIER) ---
+    # --- CALL: SÈLMAN REJÈ PULLBACK HAUSSIER (PA GEN BREAKOUT ANKÒ) ---
     last5_not_falling = (price > last5_close_mean) and (price > prev1_low)
-    is_bullish = ((hh and hl) or (prev1_close > res_local)) and last5_not_falling
+    is_bullish = (hh and hl) and last5_not_falling
 
     if is_bullish:
         clean_bull = (price > curr_open) and (body_pct >= 62.0) and (top_wick_pct <= 15.0)
-        has_room_up = ((macro_res - price) > (macro_range * 0.12)) or (price > macro_res)
+        has_room_up = (macro_res - price) > (macro_range * 0.15)
+        pullback_up = (prev1_close < prev1_open) and (price > prev1_high)
 
-        breakout_up = (price > res_local) and (prev1_close >= res_local - box_height * 0.25)
-        pullback_up = (
-            (prev2_close < prev2_open)
-            and (prev1_close > prev1_open)
-            and (price > max(prev1_high, prev2_high))
-        )
-
-        if clean_bull and has_room_up and (breakout_up or pullback_up):
-            setup_label = "Kasir Rezistans Pwòp (Breakout)" if breakout_up else "Rejè Pullback & Kontinyasyon"
+        if clean_bull and has_room_up and pullback_up:
             msg = (
-                f"🤖 {VERSION} 💎\n"
+                f"🤖 ROMARIO PRO — PRICE ACTION PULLBACK 💎\n"
                 f"🟢 CALL | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
                 f"📊 Estrikti 15 Bouji: Haussier (HH + HL + Last5 OK)\n"
                 f"🧱 Nivo Kle: Rezistans {res_local:.5f} | Sipò {sup_local:.5f}\n"
-                f"🕯️ Konfigirasyon: {setup_label}\n"
+                f"🕯️ Konfigirasyon: Rejè Pullback & Kontinyasyon\n"
                 f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anwo {top_wick_pct:.0f}%\n"
                 f"🎯 Kot Referans: {price:.5f}\n"
                 f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
@@ -400,29 +389,22 @@ def analyze_pro_price_action(candles_or_df, pair, payout, next_candle_str):
             )
             return "CALL", msg
 
-    # --- SCAN PUT (BAISSIER) ---
+    # --- PUT: SÈLMAN REJÈ PULLBACK BAISSIER (PA GEN BREAKOUT ANKÒ) ---
     last5_not_rising = (price < last5_close_mean) and (price < prev1_high)
-    is_bearish = ((lh and ll) or (prev1_close < sup_local)) and last5_not_rising
+    is_bearish = (lh and ll) and last5_not_rising
 
     if is_bearish:
         clean_bear = (price < curr_open) and (body_pct >= 62.0) and (bot_wick_pct <= 15.0)
-        has_room_down = ((price - macro_sup) > (macro_range * 0.12)) or (price < macro_sup)
+        has_room_down = (price - macro_sup) > (macro_range * 0.15)
+        pullback_down = (prev1_close > prev1_open) and (price < prev1_low)
 
-        breakout_down = (price < sup_local) and (prev1_close <= sup_local + box_height * 0.25)
-        pullback_down = (
-            (prev2_close > prev2_open)
-            and (prev1_close < prev1_open)
-            and (price < min(prev1_low, prev2_low))
-        )
-
-        if clean_bear and has_room_down and (breakout_down or pullback_down):
-            setup_label = "Kasir Sipò Pwòp (Breakout)" if breakout_down else "Rejè Pullback & Kontinyasyon"
+        if clean_bear and has_room_down and pullback_down:
             msg = (
-                f"🤖 {VERSION} 💎\n"
+                f"🤖 ROMARIO PRO — PRICE ACTION PULLBACK 💎\n"
                 f"🔴 PUT | {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
                 f"📊 Estrikti 15 Bouji: Baissier (LH + LL + Last5 OK)\n"
                 f"🧱 Nivo Kle: Sipò {sup_local:.5f} | Rezistans {res_local:.5f}\n"
-                f"🕯️ Konfigirasyon: {setup_label}\n"
+                f"🕯️ Konfigirasyon: Rejè Pullback & Kontinyasyon\n"
                 f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anba {bot_wick_pct:.0f}%\n"
                 f"🎯 Kot Referans: {price:.5f}\n"
                 f"⏭️ Next Candle: {next_candle_str} (60s | UTC-5)\n"
