@@ -10,13 +10,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — SCANNER 20 BOUJI (M1)
-# - 100% menm jan ak premye tès 20 bouji yo (7/10 = 70% presizyon)
-# - Analize egzakteman 20 dènye bouji M1 yo (Price Action pi)
-# - Voye siyal final 10s avan pwochen bouji a (fenèt 8s - 12s)
+# ROMARIO PRO — SCANNER 20 BOUJI "JE NOU 95%" (M1)
+# - Vrè Liy Gri (S/R >= 2 touches sou 30 dènye bouji yo)
+# - Analize 20 dènye bouji M1 yo (Price Action pi, san EMA)
+# - Bloke IRR/USD OTC, SAR/CNY OTC, ak LBPUSD_otc
+# - Priyorite gwo pè OTC (major / gwo likidite) san limite lis la
 # =====================================================
 
-VERSION = "ROMARIO PRO 20-CANDLE M1 (PURE EYE LOGIC)"
+VERSION = "ROMARIO PRO 20-CANDLE M1 (JE NOU 95%)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -33,19 +34,33 @@ MAX_RECONNECTS = 5
 RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
-MIN_CANDLES = 20
+MIN_CANDLES = 30
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
 SIGNAL_WINDOW_MAX = 12.0
 SIGNAL_WINDOW_MIN = 8.0
 
-# Pè bloke (503 dead symbols + IRR/USD OTC & SAR/CNY OTC)
 SKIP_SYMBOLS = {
     "LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc", "LBP/USD OTC",
     "IRRUSD_otc", "IRRUSD-OTC", "IRRUSD-otc", "IRR/USD OTC", "IRRUSD",
     "SARCNY_otc", "SARCNY-OTC", "SARCNY-otc", "SAR/CNY OTC", "SARCNY",
 }
 SKIP_SYMBOLS_LOWER = {s.lower() for s in SKIP_SYMBOLS}
+
+# Priyorite gwo pè OTC (pi gwo pwa an premye)
+MAJOR_PAIR_PRIORITY = {
+    "EURUSD": 100,
+    "GBPUSD": 95,
+    "USDJPY": 90,
+    "AUDUSD": 85,
+    "USDCAD": 80,
+    "USDCHF": 75,
+    "EURJPY": 70,
+    "GBPJPY": 65,
+    "EURGBP": 60,
+    "AUDJPY": 55,
+    "NZDUSD": 50,
+}
 
 LOSS_COOLDOWN_SECONDS = 1800
 SERVER_503_COOLDOWN_SECONDS = 1800
@@ -109,7 +124,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-20Candles-M1/1.0",
+            "User-Agent": "RomarioPro-Eye95-M1/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -140,6 +155,18 @@ def format_display_pair(symbol):
         return f"{clean[:3].upper()}/{clean[3:].upper()}{suffix}"
 
     return raw
+
+
+def major_pair_rank(symbol):
+    raw = str(symbol).upper()
+    core = raw.replace("_OTC", "").replace("-OTC", "").replace("/", "").replace("#", "")
+    if core in MAJOR_PAIR_PRIORITY:
+        return MAJOR_PAIR_PRIORITY[core]
+    if any(curr in core for curr in ("BTC", "ETH", "SOL", "XRP", "AAPL", "MSFT", "NVDA", "TSLA")):
+        return 40
+    if len(core) == 6 and core.isalpha():
+        return 30
+    return 10
 
 
 def is_symbol_blocked(symbol):
@@ -302,7 +329,7 @@ def send_telegram_fn(message, parse_mode="HTML"):
 def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote=None):
     quote = entry_quote if entry_quote is not None else signal_data["ref_quote"]
     return (
-        f"🚨 <b>SIYAL SCANNÈ 20 BOUJI (M1)</b> 🚨\n\n"
+        f"🚨 <b>SIYAL JE NOU 95% (M1)</b> 🚨\n\n"
         f"🤖 {VERSION}\n"
         f"📊 <b>Pè Lajan:</b> {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"🎯 <b>Direksyon:</b> {signal_data['signal']}\n"
@@ -310,7 +337,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"💡 <b>Rezon:</b> {signal_data['reason']}\n"
         f"📈 <b>Pri Aktif:</b> {format_price(quote)}\n"
         f"📏 <b>20 Bouji:</b> Tandans={signal_data['structure']} | "
-        f"Mid={format_price(signal_data['midpoint'])} | "
+        f"LiyGri={format_price(signal_data['midpoint'])} | "
         f"Sup={format_price(signal_data['support'])} | "
         f"Res={format_price(signal_data['resistance'])}\n"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
@@ -337,134 +364,163 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# SCANNER 20 BOUJI — 100% MENM JAN AK PREMYE TÈS JE NOU
+# SCANNER "JE NOU 95%" — VRÈ LIY GRI + 20 BOUJI
 # =====================================================
+
+def find_real_sr_level(candles: list, current_price: float, tolerance: float):
+    """
+    Imite je nou: chèche yon nivo orizontal (Liy Gri) kote bouji yo
+    te frape ak vire omwen 2 fwa nan 30 dènye minit yo.
+    """
+    pivots = []
+    for i in range(1, len(candles) - 1):
+        # Pwent anlè (Swing High)
+        if candles[i]["high"] >= candles[i - 1]["high"] and candles[i]["high"] >= candles[i + 1]["high"]:
+            pivots.append(candles[i]["high"])
+        # Pwent anba (Swing Low)
+        if candles[i]["low"] <= candles[i - 1]["low"] and candles[i]["low"] <= candles[i + 1]["low"]:
+            pivots.append(candles[i]["low"])
+
+    touches = [p for p in pivots if abs(p - current_price) <= tolerance]
+    if len(touches) >= 2:
+        return sum(touches) / len(touches), len(touches)
+    return None, 0
+
 
 def analyze_20_candles(pair: str, candles: list):
     """
-    100% menm 4 etap je nou te itilize nan premye tès 20 bouji yo:
-    1. Tandans Global 20 bouji yo (Higher Highs/Lows vs Lower Highs/Lows).
-    2. Zòn Sipò, Rezistans, ak Liy Gri Mitan (Midpoint) sou 20 bouji yo.
-    3. Gwosè kò bouji 19 & 20 (Fatig / Momantòm).
-    4. Deklanchè final sou bouji 20 (Rebondisman, Rejè, Engulfing, oswa Kontinyasyon).
+    Vèsyon 'Je Nou 95%':
+    1. Chèche VRÈ Liy Gri a (kote pri a te frape >= 2 fwa) olye de yon senp mitan.
+    2. Li 20 dènye bouji yo (Tandans, Gwosè Kò, Mèch Rejè, Espas Lib).
+    3. Bloke Plafon/Plancher & Overextension.
     """
     if is_symbol_blocked(pair):
         return None, "pair_blocked"
 
-    if not candles or len(candles) < 20:
-        return None, "not_enough_20_candles"
+    if not candles or len(candles) < 30:
+        return None, "not_enough_candles"
 
+    last_30 = candles[-30:]
     last_20 = candles[-20:]
     first_10 = last_20[:10]
-    second_10 = last_20[10:]
+    last_10 = last_20[10:]
 
     high_1 = max(c["high"] for c in first_10)
     low_1 = min(c["low"] for c in first_10)
-    high_2 = max(c["high"] for c in second_10)
-    low_2 = min(c["low"] for c in second_10)
+    high_2 = max(c["high"] for c in last_10)
+    low_2 = min(c["low"] for c in last_10)
 
-    resistance = max(c["high"] for c in last_20)
-    support = min(c["low"] for c in last_20)
-    midpoint = (resistance + support) / 2.0
-
+    resistance = max(high_1, high_2)
+    support = min(low_1, low_2)
     range_height = resistance - support
     if range_height == 0:
         return None, "flat_range"
 
-    if high_2 > high_1 and low_2 > low_1:
-        structure = "UP"
-    elif high_2 < high_1 and low_2 < low_1:
-        structure = "DOWN"
-    else:
-        structure = "RANGE"
+    sr_tolerance = range_height * 0.10
 
-    sr_tolerance = range_height * 0.12
+    c20 = last_20[-1]
+    c19 = last_20[-2]
+    c_open = c20["open"]
+    c_close = c20["close"]
+    c_high = c20["high"]
+    c_low = c20["low"]
 
-    colors_20 = [
+    # Jwenn VRÈ Liy Gri a (kote pri a te rebondi/rejte omwen 2 fwa)
+    real_sr, touch_count = find_real_sr_level(last_30[:-1], c_close, sr_tolerance)
+    if real_sr is None:
+        real_sr, touch_count = find_real_sr_level(
+            last_30[:-1], c_low if c_close > c_open else c_high, sr_tolerance
+        )
+
+    uptrend = (high_2 > high_1 and low_2 > low_1)
+    downtrend = (high_2 < high_1 and low_2 < low_1)
+
+    # Filtre Sekirite Je Nou
+    last_6 = last_20[-6:]
+    if (max(c["high"] for c in last_6) - min(c["low"] for c in last_6)) < (range_height * 0.25):
+        return None, "flat_6_candles"
+
+    colors_5 = [
         "GREEN" if c["close"] > c["open"] else ("RED" if c["close"] < c["open"] else "DOJI")
-        for c in last_20
+        for c in last_20[-5:]
     ]
+    if colors_5 in (
+        ["GREEN", "RED", "GREEN", "RED", "GREEN"],
+        ["RED", "GREEN", "RED", "GREEN", "RED"]
+    ):
+        return None, "ping_pong_chop"
 
-    if colors_20[-4:] == ["GREEN", "GREEN", "GREEN", "GREEN"]:
-        return None, "fatigue_4_green"
-    if colors_20[-4:] == ["RED", "RED", "RED", "RED"]:
-        return None, "fatigue_4_red"
+    if colors_5[-4:] == ["GREEN", "GREEN", "GREEN", "GREEN"] or colors_5[-4:] == ["RED", "RED", "RED", "RED"]:
+        return None, "exhaustion_4_candles"
 
-    c_prev = last_20[-2]
-    c_curr = last_20[-1]
+    body = abs(c_close - c_open)
+    upper_wick = c_high - max(c_open, c_close)
+    lower_wick = min(c_open, c_close) - c_low
+    if body == 0:
+        return None, "doji_candle"
 
-    body_curr = abs(c_curr["close"] - c_curr["open"])
-    size_curr = c_curr["high"] - c_curr["low"]
-    if size_curr == 0 or body_curr == 0:
-        return None, "doji_or_zero_size"
+    avg_body = sum(abs(c["close"] - c["open"]) for c in last_20) / 20.0
+    if body < (avg_body * 0.60):
+        return None, "small_weak_body"
 
-    upper_wick = c_curr["high"] - max(c_curr["open"], c_curr["close"])
-    lower_wick = min(c_curr["open"], c_curr["close"]) - c_curr["low"]
+    is_green = c_close > c_open
+    is_red = c_close < c_open
 
-    is_green = c_curr["close"] > c_curr["open"]
-    is_red = c_curr["close"] < c_curr["open"]
+    last_3_move = max(c["high"] for c in last_20[-3:]) - min(c["low"] for c in last_20[-3:])
+    is_overextended = last_3_move > (range_height * 0.55) or body > (avg_body * 2.2)
 
-    near_support = abs(c_curr["low"] - support) <= sr_tolerance
-    near_resistance = abs(c_curr["high"] - resistance) <= sr_tolerance
-    near_midpoint = abs(c_curr["close"] - midpoint) <= sr_tolerance
+    in_top_ceiling = c_close >= (resistance - range_height * 0.15)
+    in_bottom_floor = c_close <= (support + range_height * 0.15)
 
-    bullish_engulfing = (
-        c_prev["close"] < c_prev["open"]
-        and c_curr["close"] > c_prev["open"]
-    )
-    bearish_engulfing = (
-        c_prev["close"] > c_prev["open"]
-        and c_curr["close"] < c_prev["open"]
-    )
-
-    last_3_green = colors_20[-3:] == ["GREEN", "GREEN", "GREEN"]
-    last_3_red = colors_20[-3:] == ["RED", "RED", "RED"]
+    on_real_grey_line = real_sr is not None and touch_count >= 2
 
     signal = None
     direction = None
     reason = ""
+    structure_label = "UPTREND" if uptrend else ("DOWNTREND" if downtrend else "RANGE")
 
-    if structure == "UP" and is_green:
-        if near_support or near_midpoint or bullish_engulfing or lower_wick > body_curr * 1.1:
+    # A. CALL (VÈT) — Sèlman si l sou VRÈ Liy Gri a (2+ touche) + espas lib
+    if uptrend and is_green and not in_top_ceiling and not is_overextended:
+        bullish_engulfing = (c19["close"] < c19["open"] and c_close > c19["open"])
+        lower_wick_bounce = (lower_wick > body * 1.1 and upper_wick < body * 0.45)
+        has_room = (resistance - c_close) > (body * 1.0)
+
+        if on_real_grey_line and (bullish_engulfing or lower_wick_bounce) and has_room:
             signal = "CALL 🟢"
             direction = "CALL"
-            reason = "Tandans UP (20 bouji) + Rebondisman/Engulfing"
-        elif last_3_green and upper_wick < body_curr * 0.45:
-            signal = "CALL 🟢"
-            direction = "CALL"
-            reason = "Kontinyasyon UP (3 bouji vèt solid)"
-    elif structure == "DOWN" and is_red and not last_3_green:
-        if near_resistance or near_midpoint or bearish_engulfing or upper_wick > body_curr * 1.1:
+            reason = f"Tandans Montan + Rebondisman sou Liy Gri ({touch_count} touche)"
+
+    # B. PUT (WOUJ) — Sèlman si l sou VRÈ Liy Gri a (2+ touche) + espas lib
+    if downtrend and is_red and not in_bottom_floor and not is_overextended:
+        bearish_engulfing = (c19["close"] > c19["open"] and c_close < c19["open"])
+        upper_wick_reject = (upper_wick > body * 1.1 and lower_wick < body * 0.45)
+        has_room = (c_close - support) > (body * 1.0)
+
+        if on_real_grey_line and (bearish_engulfing or upper_wick_reject) and has_room:
             signal = "PUT 🔴"
             direction = "PUT"
-            reason = "Tandans DOWN (20 bouji) + Rejè/Engulfing"
-        elif last_3_red and lower_wick < body_curr * 0.45:
+            reason = f"Tandans Desandan + Rejè sou Liy Gri ({touch_count} touche)"
+
+    # C. REJÈ MÈCH ANLÈ SOU VRÈ LIY GRI A (Shooting Star)
+    if not signal and is_red and not uptrend and not in_bottom_floor:
+        if on_real_grey_line and upper_wick > (body * 1.4) and lower_wick < (body * 0.35):
             signal = "PUT 🔴"
             direction = "PUT"
-            reason = "Kontinyasyon DOWN (3 bouji wouj solid)"
-    elif structure == "RANGE":
-        if is_green and near_support and lower_wick > body_curr * 1.2:
-            signal = "CALL 🟢"
-            direction = "CALL"
-            reason = "Rebondisman sou baz Range 20 bouji"
-        elif is_red and near_resistance and upper_wick > body_curr * 1.2:
-            signal = "PUT 🔴"
-            direction = "PUT"
-            reason = "Rejè sou tèt Range 20 bouji"
+            reason = f"Rejè Mèch Anlè sou Liy Gri ({touch_count} touche)"
 
     if signal:
         return {
             "signal": signal,
             "direction": direction,
             "reason": reason,
-            "structure": structure,
-            "ref_quote": c_curr["close"],
+            "structure": structure_label,
+            "ref_quote": c_close,
             "resistance": resistance,
             "support": support,
-            "midpoint": midpoint,
-        }, f"VALID_{direction}"
+            "midpoint": real_sr if real_sr else (resistance + support) / 2.0,
+        }, f"VALID_{direction}_{structure_label}"
 
-    return None, "no_20_candle_setup"
+    return None, f"no_eye_setup_{structure_label}"
 
 
 def score_setup_quality(candles):
@@ -502,9 +558,14 @@ def get_eligible_symbols():
         if payout < MIN_PAYOUT:
             continue
         seen.add(symbol)
-        eligible.append({"symbol": symbol, "payout": payout})
+        eligible.append({
+            "symbol": symbol,
+            "payout": payout,
+            "major_rank": major_pair_rank(symbol),
+        })
 
-    eligible.sort(key=lambda x: (-x["payout"], x["symbol"]))
+    # Gwo pè an priyorite an premye, apresa payout ki pi wo
+    eligible.sort(key=lambda x: (-x["major_rank"], -x["payout"], x["symbol"]))
     return eligible
 
 
@@ -559,13 +620,15 @@ def get_candles(symbol):
 def download_all_histories(eligible):
     histories = {}
     ranked = []
+    # Pa limite lis la — pran tout pè ki pwòp (san IRR/SAR/LBP)
     clean_eligible = [item for item in eligible if is_clean_pair(item["symbol"])]
 
-    log(f"Scanning {len(clean_eligible)} OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
+    log(f"Scanning all {len(clean_eligible)} OTC pairs (major pairs prioritized) with payout >= {MIN_PAYOUT:.0f}%")
 
     def fetch(item):
         candles = get_candles(item["symbol"])
         enriched = dict(item)
+        enriched["major_rank"] = major_pair_rank(item["symbol"])
         enriched["setup_score"] = score_setup_quality(candles) if candles else 0.0
         return enriched, candles
 
@@ -580,7 +643,7 @@ def download_all_histories(eligible):
             except Exception as exc:
                 log(f"History error {futures[future]['symbol']}: {exc}")
 
-    ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
+    ranked.sort(key=lambda x: (-x["setup_score"], -x["major_rank"], -x["payout"], x["symbol"]))
     return histories, ranked
 
 
@@ -595,12 +658,13 @@ def refresh_ranked_pairs(eligible, histories):
             if candles:
                 histories[sym] = candles
                 row = dict(item)
+                row["major_rank"] = major_pair_rank(sym)
                 row["setup_score"] = score_setup_quality(candles)
                 ranked.append(row)
         except Exception as exc:
             log(f"Refresh error {sym}: {exc}")
 
-    ranked.sort(key=lambda x: (-x["setup_score"], -x["payout"], x["symbol"]))
+    ranked.sort(key=lambda x: (-x["setup_score"], -x["major_rank"], -x["payout"], x["symbol"]))
     return ranked or None
 
 
@@ -861,7 +925,7 @@ def main():
 
     histories, ranked = download_all_histories(eligible)
     if not ranked:
-        log("Pa gen okenn pè ki gen ase istwa 20 bouji.")
+        log("Pa gen okenn pè ki gen ase istwa 30 bouji.")
         return
 
     active_limit = min(MAX_STREAM_PAIRS, len(ranked))
