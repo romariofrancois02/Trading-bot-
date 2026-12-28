@@ -10,13 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — SCANNER 30 BOUJI (100% PRICE ACTION / JE NOU)
-# - Bouji 1 - 25: Estrikti (Higher Highs / Lower Lows + Tèt + Baz + Liy Mitan)
-# - Bouji 26 - 30: Aksyon Pri (Mèch Rejè, Engulfing, Kasir 3 Bouji, Filtre Konsolidasyon)
-# - Pa gen EMA, pa gen endikatè ki an reta — 100% lekti bouji pi
+# ROMARIO PRO — SCANNER 30+ BOUJI (100% PURE PRICE ACTION)
+# - Koreksyon aplike sou 5 LOSS reyèl yo (San endikatè ekstèn)
+# - Kat Jeyografik (30 bouji) + Deklanchè (5 dènye bouji)
+# - Filtre: Nivo Kle, Bwat Plat, Overextension, & Pa Pari Kont Tandans
 # =====================================================
 
-VERSION = "ROMARIO PRO 30-CANDLE PURE PRICE ACTION (92%)"
+VERSION = "ROMARIO PRO 30-CANDLE V3 (PURE PRICE ACTION)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -33,7 +33,7 @@ MAX_RECONNECTS = 5
 RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
-MIN_CANDLES = 30
+MIN_CANDLES = 35
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
 SIGNAL_WINDOW_MAX = 12.0
@@ -109,7 +109,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-PriceAction-M1/2.0",
+            "User-Agent": "RomarioPro-PriceAction-M1/3.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -148,11 +148,17 @@ def is_symbol_blocked(symbol):
         return True
     s_low = s.lower()
     compact = s_low.replace("/", "").replace("-", "").replace("_", "").replace(" ", "")
-    if s_low in SKIP_SYMBOLS_LOWER or compact in {"lbpusdotc", "irrusdotc", "sarrcnyotc", "sarcnyotc", "irrUsd".lower(), "sarCny".lower()}:
+    if s_low in SKIP_SYMBOLS_LOWER or compact in {
+        "lbpusdotc", "irrusdotc", "sarcnyotc", "irrUsd".lower(), "sarCny".lower()
+    }:
         return True
     with _state_lock:
         until = symbol_503_until.get(s, 0.0)
     return time.time() < until
+
+
+def is_symbol_503_blocked(symbol):
+    return is_symbol_blocked(symbol)
 
 
 def register_symbol_503(symbol):
@@ -305,7 +311,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"⏱ <b>Ekspirasyon:</b> 1 Minit (Antre nan {entry_time_str} UTC-5)\n"
         f"💡 <b>Rezon:</b> {signal_data['reason']}\n"
         f"📈 <b>Pri Aktif:</b> {format_price(quote)}\n"
-        f"📏 <b>Nivo Je Nou:</b> Estrikti={signal_data['structure']} | "
+        f"📏 <b>Kat Je Nou:</b> Estrikti={signal_data['structure']} | "
         f"Mid={format_price(signal_data['midpoint_25'])} | "
         f"Sup={format_price(signal_data['support_25'])} | "
         f"Res={format_price(signal_data['resistance_25'])}\n"
@@ -333,14 +339,15 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# SCANNER 30 BOUJI — 100% MENM JAN AK JE NOU (SANS EMA)
+# SCANNER 30+ BOUJI — 100% NAN KAD SCANNÈ A (V3)
 # =====================================================
 
 def analyze_30_candles(pair: str, candles: list):
     """
-    Li 30 dènye bouji M1 yo egzakteman jan je nou li chart la (SANS OKENN EMA):
-    - Bouji 1 - 25: Estrikti (Higher Highs/Lows, Lower Highs/Lows, Rezistans, Sipò, Liy Mitan)
-    - Bouji 26 - 30: Aksyon Pri (Mèch Rejè, Engulfing, Kasir 3 Bouji, S/R Flip)
+    Scannè 30+ Bouji M1 (100% Aksyon Pri — San okenn endikatè):
+    - Kat Jeyografik (30 bouji): Estrikti Higher Highs / Lower Lows + Tèt, Baz, Liy Mitan.
+    - Deklanchè (5 dènye bouji): Rebondisman/Rejè sou nivo kle, S/R Flip, oswa Kasir 3 bouji ki pa fatige.
+    - Filtre V3: Bwat plat (flat box), overextension, ak pa pari kont tandans.
     """
     if is_symbol_blocked(pair):
         return None, "pair_blocked"
@@ -368,6 +375,10 @@ def analyze_30_candles(pair: str, candles: list):
     if range_height == 0:
         return None, "flat_range"
 
+    # Filtre V3: evite bwat plat ki twò sere (mwens pase 0.08% mouvman)
+    if (range_height / max(abs(midpoint_25), 1e-9)) < 0.0008:
+        return None, "flat_box_blocked"
+
     if high_b > high_a and low_b > low_a:
         structure = "UP_STRUCTURE"
     elif high_b < high_a and low_b < low_a:
@@ -382,6 +393,7 @@ def analyze_30_candles(pair: str, candles: list):
         for c in trigger_5
     ]
 
+    # Evite fatig (4+ bouji konsekitif menm koulè)
     if colors_5[-4:] == ["GREEN", "GREEN", "GREEN", "GREEN"]:
         return None, "fatigue_4_green"
     if colors_5[-4:] == ["RED", "RED", "RED", "RED"]:
@@ -403,6 +415,11 @@ def analyze_30_candles(pair: str, candles: list):
     if total_size == 0 or body == 0:
         return None, "doji_or_zero_size"
 
+    # Filtre V3: evite bouji overextended (kò twò gwo parapò ak mwayèn 5 dènye bouji yo)
+    avg_body_5 = sum(abs(c["close"] - c["open"]) for c in trigger_5) / 5.0
+    if avg_body_5 > 0 and body > (avg_body_5 * 2.8):
+        return None, "overextended_candle"
+
     is_green = c_close > c_open
     is_red = c_close < c_open
 
@@ -417,51 +434,49 @@ def analyze_30_candles(pair: str, candles: list):
     direction = None
     reason = ""
 
-    if structure == "UP_STRUCTURE" and is_green:
+    # CALL (pa pari kont DOWN_STRUCTURE)
+    if structure != "DOWN_STRUCTURE" and is_green:
         bullish_engulfing = (
             prev_candle["close"] < prev_candle["open"]
             and c_close > prev_candle["open"]
         )
         strong_lower_wick = lower_wick > (body * 1.2) and upper_wick < body
 
-        if near_support or near_midpoint or bullish_engulfing or strong_lower_wick:
+        if structure == "UP_STRUCTURE" and (near_support or near_midpoint or bullish_engulfing or strong_lower_wick):
             if (resistance_25 - c_close) > (body * 0.6) or c_close > resistance_25:
                 signal = "CALL 🟢"
                 direction = "CALL"
-                reason = "Estrikti Montan + Rebondisman/Engulfing sou Nivo Kle"
-        elif last_3_green and upper_wick < (body * 0.4):
+                reason = "V3 Estrikti Montan + Rebondisman/Engulfing sou Nivo Kle"
+        elif structure == "UP_STRUCTURE" and last_3_green and upper_wick < (body * 0.4):
             signal = "CALL 🟢"
             direction = "CALL"
-            reason = "Kasir Kontinyasyon (3 Bouji Vèt Solid)"
+            reason = "V3 Kasir Kontinyasyon (3 Bouji Vèt Solid)"
+        elif structure == "RANGE" and near_support and lower_wick > (body * 1.3) and not last_3_red:
+            signal = "CALL 🟢"
+            direction = "CALL"
+            reason = "V3 Rebondisman S/R Flip sou Baz Range"
 
-    if structure == "DOWN_STRUCTURE" and is_red and not last_3_green:
+    # PUT (pa pari kont UP_STRUCTURE)
+    if not signal and structure != "UP_STRUCTURE" and is_red and not last_3_green:
         bearish_engulfing = (
             prev_candle["close"] > prev_candle["open"]
             and c_close < prev_candle["open"]
         )
         strong_upper_wick = upper_wick > (body * 1.2) and lower_wick < body
 
-        if near_resistance or near_midpoint or bearish_engulfing or strong_upper_wick:
+        if structure == "DOWN_STRUCTURE" and (near_resistance or near_midpoint or bearish_engulfing or strong_upper_wick):
             if (c_close - support_25) > (body * 0.6) or c_close < support_25:
                 signal = "PUT 🔴"
                 direction = "PUT"
-                reason = "Estrikti Desandan + Rejè/Engulfing sou Nivo Kle"
-        elif last_3_red and lower_wick < (body * 0.4):
+                reason = "V3 Estrikti Desandan + Rejè/Engulfing sou Nivo Kle"
+        elif structure == "DOWN_STRUCTURE" and last_3_red and lower_wick < (body * 0.4):
             signal = "PUT 🔴"
             direction = "PUT"
-            reason = "Kasir Kontinyasyon (3 Bouji Wouj Solid)"
-
-    if not signal and is_red and not last_3_green:
-        if (near_resistance or near_midpoint) and upper_wick > (body * 1.3):
+            reason = "V3 Kasir Kontinyasyon (3 Bouji Wouj Solid)"
+        elif structure == "RANGE" and near_resistance and upper_wick > (body * 1.3) and not last_3_red:
             signal = "PUT 🔴"
             direction = "PUT"
-            reason = "Rejè S/R Flip (Long mèch anlè)"
-
-    if not signal and is_green and not last_3_red:
-        if (near_support or near_midpoint) and lower_wick > (body * 1.3):
-            signal = "CALL 🟢"
-            direction = "CALL"
-            reason = "Rebondisman S/R Flip (Long mèch anba)"
+            reason = "V3 Rejè S/R Flip sou Tèt Range"
 
     if signal:
         return {
@@ -475,7 +490,7 @@ def analyze_30_candles(pair: str, candles: list):
             "midpoint_25": midpoint_25,
         }, f"VALID_{direction}"
 
-    return None, "no_30_candle_setup"
+    return None, "no_30_candle_setup_v3"
 
 
 def score_setup_quality(candles):
