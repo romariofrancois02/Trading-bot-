@@ -39,7 +39,7 @@ RESCAN_INTERVAL = 120
 
 # Signal is sent when the live M1 candle has 8–12 seconds remaining.
 SIGNAL_SECONDS_MIN = 8
-SIGNAL_SECONDS_MAX = 12
+SIGNAL_SECONDS_MAX = 10
 
 # Pure price-action decision thresholds.
 MIN_DIRECTION_SCORE = 8
