@@ -10,15 +10,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — SCANNER 20 BOUJI (M1)
+# ROMARIO PRO — SCANNER 20 BOUJI (M1) + WOTASYON 5 PÈ
 # - Analiz 20 bouji: Liy Gri (touches) + Rejè (DOWN) / Rebondisman (UP) + Pullback
 # - Filtè: flat, small_body, fatig 4 bouji menm koulè
+# - Wotasyon 5 NOUVO pè chak 60s (pa repete menm yo)
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
 # - Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 20-CANDLE M1 (92% PAYOUT)"
+VERSION = "ROMARIO PRO 20-CANDLE M1 ROTATE (92% PAYOUT)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -32,14 +33,14 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 45
+RESCAN_INTERVAL = 60
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
-SIGNAL_WINDOW_MAX = 11.0
-SIGNAL_WINDOW_MIN = 10.0
+SIGNAL_WINDOW_MAX = 12.0
+SIGNAL_WINDOW_MIN = 8.0
 
 # Skip dead/broken 503 OTC symbols
 SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
@@ -876,25 +877,44 @@ def main():
     active_limit = min(MAX_STREAM_PAIRS, len(ranked))
     current_bars = {}
     reconnects = 0
+    pair_offset = 0  # Wòtasyon pou l pran 5 NOUVO pè chak 60s!
     last_scan_time = time.time()
 
     log("Selected: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in ranked[:active_limit]))
 
     while datetime.now(USER_TZ).timestamp() < deadline:
         try:
-            status = run_live_stream(ranked[:active_limit], histories, current_bars, deadline)
+            if not ranked:
+                log("No ranked pairs left")
+                break
+
+            active_limit = min(MAX_STREAM_PAIRS, len(ranked))
+            # Chwazi 5 pè ki nan wotasyon aktyèl la
+            batch = [
+                ranked[(pair_offset + i) % len(ranked)]
+                for i in range(active_limit)
+            ]
+
+            status = run_live_stream(batch, histories, current_bars, deadline)
 
             if status == "stop":
                 break
 
             if status == "rescan":
-                log("Refreshing pair ranking...")
-                refreshed = refresh_ranked_pairs(eligible, histories)
-                if refreshed:
-                    ranked = refreshed
-                    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
-                    current_bars.clear()
+                # Avanse sou 5 PWOCHEN pè lajan yo (pa repete menm yo!)
+                pair_offset = (pair_offset + active_limit) % len(ranked)
+                current_bars.clear()
+                # Rafrechi istwa 5 nouvo pè sa yo sèlman pou l rapid
+                next_batch = [
+                    ranked[(pair_offset + i) % len(ranked)]
+                    for i in range(active_limit)
+                ]
+                refresh_ranked_pairs(next_batch, histories)
                 last_scan_time = time.time()
+                log(
+                    "Rotated to next batch (60s): "
+                    + ", ".join(x["symbol"] for x in next_batch)
+                )
                 continue
 
             reconnects += 1
