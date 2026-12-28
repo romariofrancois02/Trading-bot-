@@ -11,7 +11,7 @@ from datetime import datetime, timezone, timedelta
 
 # =====================================================
 # ROMARIO PRO — SCANNER 20 BOUJI (M1)
-# - Analiz 20 bouji: Liy Gri (touches) + Rejè/Rebondisman + Pullback
+# - Analiz 20 bouji: Liy Gri (touches) + Rejè (DOWN) / Rebondisman (UP) + Pullback
 # - Filtè: flat, small_body, fatig 4 bouji menm koulè
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
@@ -32,13 +32,13 @@ MAX_WAIT_SECONDS = 580
 
 MAX_STREAM_PAIRS = 5
 MAX_RECONNECTS = 5
-RESCAN_INTERVAL = 45
+RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
 MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
-SIGNAL_WINDOW_MAX = 10.0
+SIGNAL_WINDOW_MAX = 12.0
 SIGNAL_WINDOW_MIN = 8.0
 
 # Skip dead/broken 503 OTC symbols
@@ -394,24 +394,26 @@ def analyze_20_candles(pair: str, candles: list):
     green, red = b20["close"] > b20["open"], b20["close"] < b20["open"]
 
     sig, d, rsn = None, None, ""
-    # 4A. Rejè sou Liy Gri -> PUT
+    # 4A. Rejè sou Liy Gri -> SÈLMAN si tandans lan se DOWN (dn)
     if (
-        touches >= 2
+        dn
+        and touches >= 2
         and red
         and abs(b20["high"] - grey) <= tol
         and b20["close"] < grey
         and (b20["close"] - sup) > body * 0.7
     ):
-        sig, d, rsn = "PUT 🔴", "PUT", f"Rejè Liy Gri ({touches}x)"
-    # 4B. Rebondisman sou Liy Gri -> CALL
+        sig, d, rsn = "PUT 🔴", "PUT", f"Tandans DOWN + Rejè Liy Gri ({touches}x)"
+    # 4B. Rebondisman sou Liy Gri -> SÈLMAN si tandans lan se UP (up)
     elif (
-        touches >= 2
+        up
+        and touches >= 2
         and green
         and abs(b20["low"] - grey) <= tol
         and b20["close"] > grey
         and (res - b20["close"]) > body * 0.7
     ):
-        sig, d, rsn = "CALL 🟢", "CALL", f"Rebondisman Liy Gri ({touches}x)"
+        sig, d, rsn = "CALL 🟢", "CALL", f"Tandans UP + Rebondisman Liy Gri ({touches}x)"
     # 4C. Pullback ak Tandans -> CALL / PUT
     elif up and green and b19["close"] < b19["open"] and (res - b20["close"]) > body:
         sig, d, rsn = "CALL 🟢", "CALL", "Pullback Tandans Montan"
