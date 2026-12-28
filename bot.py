@@ -10,16 +10,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — SCANNER 30 BOUJI + LOJIK 20 BOUJI (M1)
-# - Bouji 1 - 25: Kat Jeyografik (EMA25 + Tèt + Baz + Liy Mitan)
-# - Bouji 26 - 30: Deklanchè (Rebondisman, S/R Flip, Engulfing, 3 Bouji)
-# - Lojik 20 Bouji: Liy Gri (touches) + Rejè/Rebondisman + Pullback + Filtè kò/fatig
+# ROMARIO PRO — SCANNER 20 BOUJI (M1)
+# - Analiz 20 bouji: Liy Gri (touches) + Rejè/Rebondisman + Pullback
+# - Filtè: flat, small_body, fatig 4 bouji menm koulè
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
 # - Manual alerts only — NO AUTOMATIC TRADING
 # =====================================================
 
-VERSION = "ROMARIO PRO 30+20-CANDLE M1 (92% PAYOUT)"
+VERSION = "ROMARIO PRO 20-CANDLE M1 (92% PAYOUT)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -36,11 +35,7 @@ MAX_RECONNECTS = 5
 RESCAN_INTERVAL = 120
 
 CANDLE_LIMIT = 150
-MIN_CANDLES = 30
-
-# True = 30-bouji ak 20-bouji dwe dakò sou menm direksyon
-# False = aksepte si youn nan de yo valid
-REQUIRE_CONFLUENCE = True
+MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
 SIGNAL_WINDOW_MAX = 12.0
@@ -120,7 +115,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-30-20Candles-M1/1.0",
+            "User-Agent": "RomarioPro-20Candles-M1/1.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -309,26 +304,31 @@ def send_telegram_fn(message, parse_mode="HTML"):
 
 def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote=None):
     quote = entry_quote if entry_quote is not None else signal_data["ref_quote"]
-    extra_20 = ""
-    if signal_data.get("grey_20") is not None:
-        extra_20 = (
-            f"🩶 <b>Liy Gri 20 Bouji:</b> {format_price(signal_data['grey_20'])} "
-            f"({signal_data.get('touches_20', 0)}x | {signal_data.get('structure_20', '-')})\n"
+
+    if "ema_25" in signal_data:
+        map_line = (
+            f"📏 <b>Kat 25 Bouji:</b> EMA={format_price(signal_data['ema_25'])} | "
+            f"Mid={format_price(signal_data['midpoint_25'])} | "
+            f"Sup={format_price(signal_data['support_25'])} | "
+            f"Res={format_price(signal_data['resistance_25'])}\n"
+        )
+    else:
+        map_line = (
+            f"📏 <b>Kat 20 Bouji ({signal_data.get('structure', '-')}):</b> "
+            f"Gri={format_price(signal_data['midpoint'])} ({signal_data.get('touches', 0)}x) | "
+            f"Sup={format_price(signal_data['support'])} | "
+            f"Res={format_price(signal_data['resistance'])}\n"
         )
 
     return (
-        f"🚨 <b>SIYAL SCANNÈ 30+20 BOUJI (M1)</b> 🚨\n\n"
+        f"🚨 <b>SIYAL SCANNÈ 20 BOUJI (M1)</b> 🚨\n\n"
         f"🤖 {VERSION}\n"
         f"📊 <b>Pè Lajan:</b> {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"🎯 <b>Direksyon:</b> {signal_data['signal']}\n"
         f"⏱ <b>Ekspirasyon:</b> 1 Minit (Antre nan {entry_time_str} UTC-5)\n"
         f"💡 <b>Rezon:</b> {signal_data['reason']}\n"
-        f"{extra_20}"
         f"📈 <b>Pri Aktif:</b> {format_price(quote)}\n"
-        f"📏 <b>Kat 25 Bouji:</b> EMA={format_price(signal_data['ema_25'])} | "
-        f"Mid={format_price(signal_data['midpoint_25'])} | "
-        f"Sup={format_price(signal_data['support_25'])} | "
-        f"Res={format_price(signal_data['resistance_25'])}\n"
+        f"{map_line}"
         f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
     )
 
@@ -353,21 +353,8 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# SCANNER 30 BOUJI + 20 BOUJI (M1)
+# SCANNER 20 BOUJI (M1)
 # =====================================================
-
-def calculate_ema(prices: list, period: int) -> float:
-    """Kalkile EMA san libreri ekstèn."""
-    if not prices:
-        return 0.0
-    if len(prices) < period:
-        return sum(prices) / len(prices)
-    multiplier = 2.0 / (period + 1)
-    ema = sum(prices[:period]) / period
-    for price in prices[period:]:
-        ema = (price - ema) * multiplier + ema
-    return ema
-
 
 def analyze_20_candles(pair: str, candles: list):
     if not candles or len(candles) < 20:
@@ -446,175 +433,17 @@ def analyze_20_candles(pair: str, candles: list):
     return None, "scan_ok"
 
 
-def analyze_30_candles(pair: str, candles: list):
-    """
-    Scannè 30 Bouji M1 + Konfliyans 20 Bouji:
-    - Bouji 1 - 25: Kat Jeyografik (Tandans + Tèt + Baz + Liy Mitan / Pivot)
-    - Bouji 26 - 30: Deklanchè (Rebondisman, Rejè S/R Flip, Engulfing, & Breakout 3 Bouji)
-    - Konfirmasyon adisyonèl: analyze_20_candles
-    """
-    if not candles or len(candles) < 30:
-        return None, "not_enough_30_candles"
-
-    last_30 = candles[-30:]
-    context_25 = last_30[:25]   # Bouji 1 - 25 (Kat jeyografik)
-    trigger_5 = last_30[25:]    # Bouji 26 - 30 (Deklanchè)
-
-    closes_25 = [c["close"] for c in context_25]
-    ema_25 = calculate_ema(closes_25, 25)
-
-    resistance_25 = max(c["high"] for c in context_25)
-    support_25 = min(c["low"] for c in context_25)
-    midpoint_25 = (resistance_25 + support_25) / 2.0
-
-    range_height = resistance_25 - support_25
-    if range_height == 0:
-        return None, "flat_range"
-
-    sr_tolerance = range_height * 0.12
-
-    current_candle = trigger_5[-1]  # Bouji 30
-    prev_candle = trigger_5[-2]     # Bouji 29
-
-    uptrend = current_candle["close"] > ema_25
-    downtrend = current_candle["close"] < ema_25
-
-    colors_5 = [
-        "GREEN" if c["close"] > c["open"] else ("RED" if c["close"] < c["open"] else "DOJI")
-        for c in trigger_5
-    ]
-
-    if colors_5[-4:] == ["GREEN", "GREEN", "GREEN", "GREEN"]:
-        return None, "fatigue_4_green"
-    if colors_5[-4:] == ["RED", "RED", "RED", "RED"]:
-        return None, "fatigue_4_red"
-
-    c_open = current_candle["open"]
-    c_close = current_candle["close"]
-    c_high = current_candle["high"]
-    c_low = current_candle["low"]
-
-    body = abs(c_close - c_open)
-    upper_wick = c_high - max(c_open, c_close)
-    lower_wick = min(c_open, c_close) - c_low
-    total_size = c_high - c_low
-
-    if total_size == 0 or body == 0:
-        return None, "doji_or_zero_size"
-
-    is_green = c_close > c_open
-    is_red = c_close < c_open
-
-    last_3_green = colors_5[-3:] == ["GREEN", "GREEN", "GREEN"]
-    last_3_red = colors_5[-3:] == ["RED", "RED", "RED"]
-
-    near_support = abs(c_low - support_25) <= sr_tolerance
-    near_resistance = abs(c_high - resistance_25) <= sr_tolerance
-    near_midpoint = abs(c_close - midpoint_25) <= sr_tolerance
-
-    signal_30 = None
-    direction_30 = None
-    reason_30 = ""
-
-    # A. KONFIGIRASYON CALL (VÈT)
-    if uptrend and is_green:
-        bullish_engulfing = (
-            prev_candle["close"] < prev_candle["open"]
-            and c_close > prev_candle["open"]
-        )
-        strong_lower_wick = lower_wick > (body * 1.2) and upper_wick < body
-
-        if near_support or near_midpoint or bullish_engulfing or strong_lower_wick:
-            if (resistance_25 - c_close) > (body * 0.6) or c_close > resistance_25:
-                signal_30 = "CALL 🟢"
-                direction_30 = "CALL"
-                reason_30 = "Tandans Montan + Rebondisman/Engulfing sou Nivo Kle"
-        elif last_3_green and upper_wick < (body * 0.4):
-            signal_30 = "CALL 🟢"
-            direction_30 = "CALL"
-            reason_30 = "Kasir Kontinyasyon (3 Bouji Vèt Solid san rejè anlè)"
-
-    # B. KONFIGIRASYON PUT (WOUJ)
-    if downtrend and is_red:
-        if not last_3_green:
-            bearish_engulfing = (
-                prev_candle["close"] > prev_candle["open"]
-                and c_close < prev_candle["open"]
-            )
-            strong_upper_wick = upper_wick > (body * 1.2) and lower_wick < body
-
-            if near_resistance or near_midpoint or bearish_engulfing or strong_upper_wick:
-                if (c_close - support_25) > (body * 0.6) or c_close < support_25:
-                    signal_30 = "PUT 🔴"
-                    direction_30 = "PUT"
-                    reason_30 = "Tandans Desandan + Rejè/Engulfing sou Nivo Kle"
-            elif last_3_red and lower_wick < (body * 0.4):
-                signal_30 = "PUT 🔴"
-                direction_30 = "PUT"
-                reason_30 = "Kasir Kontinyasyon (3 Bouji Wouj Solid san rejè anba)"
-
-    # C. S/R FLIP (PUT)
-    if not signal_30 and is_red and not last_3_green:
-        if (near_resistance or near_midpoint) and upper_wick > (body * 1.3):
-            signal_30 = "PUT 🔴"
-            direction_30 = "PUT"
-            reason_30 = "Rejè S/R Flip (Long mèch anlè sou Liy Rezistans/Mitan)"
-
-    # D. S/R FLIP (CALL)
-    if not signal_30 and is_green and not last_3_red:
-        if (near_support or near_midpoint) and lower_wick > (body * 1.3):
-            signal_30 = "CALL 🟢"
-            direction_30 = "CALL"
-            reason_30 = "Rebondisman S/R Flip (Long mèch anba sou Liy Sipò/Mitan)"
-
-    data_20, diag_20 = analyze_20_candles(pair, last_30)
-
-    if REQUIRE_CONFLUENCE:
-        if not signal_30 or not data_20:
-            return None, f"no_confluence(30:{direction_30 or 'none'},20:{diag_20})"
-        if direction_30 != data_20["direction"]:
-            return None, f"conflict_30_{direction_30}_vs_20_{data_20['direction']}"
-        final_signal = signal_30
-        final_dir = direction_30
-        final_reason = f"{reason_30} + {data_20['reason']}"
-    else:
-        if signal_30:
-            final_signal = signal_30
-            final_dir = direction_30
-            final_reason = reason_30 + (f" + {data_20['reason']}" if data_20 else "")
-        elif data_20:
-            final_signal = data_20["signal"]
-            final_dir = data_20["direction"]
-            final_reason = data_20["reason"]
-        else:
-            return None, f"no_30_20_setup({diag_20})"
-
-    return {
-        "signal": final_signal,
-        "direction": final_dir,
-        "reason": final_reason,
-        "ref_quote": c_close,
-        "ema_25": ema_25,
-        "resistance_25": resistance_25,
-        "support_25": support_25,
-        "midpoint_25": midpoint_25,
-        "grey_20": data_20["midpoint"] if data_20 else None,
-        "touches_20": data_20["touches"] if data_20 else 0,
-        "structure_20": data_20["structure"] if data_20 else "-",
-    }, f"VALID_{final_dir}"
-
-
 def score_setup_quality(candles):
     if not candles or len(candles) < MIN_CANDLES:
         return 0.0
 
-    signal_data, _ = analyze_30_candles("SCORE", candles)
+    signal_data, _ = analyze_20_candles("SCORE", candles)
     if signal_data:
         return 100.0
 
-    last_25 = candles[-25:]
-    hi = max(c["high"] for c in last_25)
-    lo = min(c["low"] for c in last_25)
+    last_20 = candles[-20:]
+    hi = max(c["high"] for c in last_20)
+    lo = min(c["low"] for c in last_20)
     spread = (hi - lo) / max(abs(lo), 1e-9)
     return round(min(80.0, spread * 10000.0), 2)
 
@@ -982,7 +811,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 and SIGNAL_WINDOW_MIN <= seconds_left <= SIGNAL_WINDOW_MAX
             ):
                 window = build_live_window(symbol, histories, current)
-                signal_data, diag = analyze_30_candles(symbol, window)
+                signal_data, diag = analyze_20_candles(symbol, window)
                 log(f"{symbol} ({int(seconds_left)}s): {diag}")
 
                 if signal_data:
