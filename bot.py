@@ -10,15 +10,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 # =====================================================
-# ROMARIO PRO — SCANNER 30 BOUJI (M1)
-# - Bouji 1 - 25: Kat Jeyografik (EMA25 + Tèt + Baz + Liy Mitan)
-# - Bouji 26 - 30: Deklanchè (Rebondisman, S/R Flip, Engulfing, 3 Bouji)
-# - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
-# - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
-# - Manual alerts only — NO AUTOMATIC TRADING
+# ROMARIO PRO — SCANNER 30 BOUJI (100% PRICE ACTION / JE NOU)
+# - Bouji 1 - 25: Estrikti (Higher Highs / Lower Lows + Tèt + Baz + Liy Mitan)
+# - Bouji 26 - 30: Aksyon Pri (Mèch Rejè, Engulfing, Kasir 3 Bouji, Filtre Konsolidasyon)
+# - Pa gen EMA, pa gen endikatè ki an reta — 100% lekti bouji pi
 # =====================================================
 
-VERSION = "ROMARIO PRO 30-CANDLE M1 (92% PAYOUT)"
+VERSION = "ROMARIO PRO 30-CANDLE PURE PRICE ACTION (92%)"
 
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
@@ -41,19 +39,16 @@ MIN_CANDLES = 30
 SIGNAL_WINDOW_MAX = 12.0
 SIGNAL_WINDOW_MIN = 8.0
 
-# Skip dead/broken 503 OTC symbols
-SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
-
-# =====================================================
-# PAIR FILTERING — TOUT MACHE YO
-# =====================================================
+# Pè bloke (503 dead symbols + IRR/USD OTC & SAR/CNY OTC)
+SKIP_SYMBOLS = {
+    "LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc", "LBP/USD OTC",
+    "IRRUSD_otc", "IRRUSD-OTC", "IRRUSD-otc", "IRR/USD OTC", "IRRUSD",
+    "SARCNY_otc", "SARCNY-OTC", "SARCNY-otc", "SAR/CNY OTC", "SARCNY",
+}
+SKIP_SYMBOLS_LOWER = {s.lower() for s in SKIP_SYMBOLS}
 
 LOSS_COOLDOWN_SECONDS = 1800
 SERVER_503_COOLDOWN_SECONDS = 1800
-
-# =====================================================
-# API SETTINGS
-# =====================================================
 
 API_CONNECT_TIMEOUT = 4
 API_READ_TIMEOUT = 10
@@ -87,7 +82,6 @@ last_scan_time = time.time()
 # =====================================================
 
 class StreamRateLimitError(Exception):
-
     def __init__(self, message, retry_after=30):
         super().__init__(message)
         self.retry_after = retry_after
@@ -115,7 +109,7 @@ def get_session():
         _thread_local.session = requests.Session()
         _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "User-Agent": "RomarioPro-30Candles-M1/1.0",
+            "User-Agent": "RomarioPro-PriceAction-M1/2.0",
             "Accept": "application/json"
         })
     return _thread_local.session
@@ -148,9 +142,13 @@ def format_display_pair(symbol):
     return raw
 
 
-def is_symbol_503_blocked(symbol):
+def is_symbol_blocked(symbol):
     s = str(symbol).strip()
-    if s in SKIP_SYMBOLS:
+    if not s:
+        return True
+    s_low = s.lower()
+    compact = s_low.replace("/", "").replace("-", "").replace("_", "").replace(" ", "")
+    if s_low in SKIP_SYMBOLS_LOWER or compact in {"lbpusdotc", "irrusdotc", "sarrcnyotc", "sarcnyotc", "irrUsd".lower(), "sarCny".lower()}:
         return True
     with _state_lock:
         until = symbol_503_until.get(s, 0.0)
@@ -166,8 +164,7 @@ def register_symbol_503(symbol):
 
 
 def is_clean_pair(symbol):
-    s = str(symbol).strip()
-    return bool(s) and not is_symbol_503_blocked(s)
+    return not is_symbol_blocked(symbol)
 
 
 def compute_entry_timestamp(bar_time):
@@ -176,17 +173,13 @@ def compute_entry_timestamp(bar_time):
 
 def can_send_signal(pair, entry_time, commit=False):
     now = time.time()
-
     with _state_lock:
         if now < pair_cooldown.get(pair, 0):
             return False, "pair_in_30m_cooldown"
-
         if sent_candles.get(pair) == entry_time:
             return False, "duplicate_candle_blocked"
-
         if commit:
             sent_candles[pair] = entry_time
-
     return True, "ok"
 
 
@@ -312,7 +305,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"⏱ <b>Ekspirasyon:</b> 1 Minit (Antre nan {entry_time_str} UTC-5)\n"
         f"💡 <b>Rezon:</b> {signal_data['reason']}\n"
         f"📈 <b>Pri Aktif:</b> {format_price(quote)}\n"
-        f"📏 <b>Kat 25 Bouji:</b> EMA={format_price(signal_data['ema_25'])} | "
+        f"📏 <b>Nivo Je Nou:</b> Estrikti={signal_data['structure']} | "
         f"Mid={format_price(signal_data['midpoint_25'])} | "
         f"Sup={format_price(signal_data['support_25'])} | "
         f"Res={format_price(signal_data['resistance_25'])}\n"
@@ -340,40 +333,32 @@ def handle_trade_result(pair, payout, is_win, entry_price, exit_price):
 
 
 # =====================================================
-# SCANNER 30 BOUJI (M1)
+# SCANNER 30 BOUJI — 100% MENM JAN AK JE NOU (SANS EMA)
 # =====================================================
-
-def calculate_ema(prices: list, period: int) -> float:
-    """Kalkile EMA san libreri ekstèn."""
-    if not prices:
-        return 0.0
-    if len(prices) < period:
-        return sum(prices) / len(prices)
-    multiplier = 2.0 / (period + 1)
-    ema = sum(prices[:period]) / period
-    for price in prices[period:]:
-        ema = (price - ema) * multiplier + ema
-    return ema
-
 
 def analyze_30_candles(pair: str, candles: list):
     """
-    Scannè 30 Bouji M1 (100% menm jan ak lekti je nou):
-    - Bouji 1 - 25: Kat Jeyografik (Tandans + Tèt + Baz + Liy Mitan / Pivot)
-    - Bouji 26 - 30: Deklanchè (Rebondisman, Rejè S/R Flip, Engulfing, & Breakout 3 Bouji)
+    Li 30 dènye bouji M1 yo egzakteman jan je nou li chart la (SANS OKENN EMA):
+    - Bouji 1 - 25: Estrikti (Higher Highs/Lows, Lower Highs/Lows, Rezistans, Sipò, Liy Mitan)
+    - Bouji 26 - 30: Aksyon Pri (Mèch Rejè, Engulfing, Kasir 3 Bouji, S/R Flip)
     """
+    if is_symbol_blocked(pair):
+        return None, "pair_blocked"
+
     if not candles or len(candles) < 30:
         return None, "not_enough_30_candles"
 
     last_30 = candles[-30:]
-    context_25 = last_30[:25]   # Bouji 1 - 25 (Kat jeyografik)
-    trigger_5 = last_30[25:]    # Bouji 26 - 30 (Deklanchè)
+    context_25 = last_30[:25]
+    trigger_5 = last_30[25:]
 
-    # ==========================================================
-    # 1. KAT JEYOGRAFIK LA (BOUJI 1 - 25)
-    # ==========================================================
-    closes_25 = [c["close"] for c in context_25]
-    ema_25 = calculate_ema(closes_25, 25)
+    half_a = context_25[:12]
+    half_b = context_25[12:]
+
+    high_a = max(c["high"] for c in half_a)
+    low_a = min(c["low"] for c in half_a)
+    high_b = max(c["high"] for c in half_b)
+    low_b = min(c["low"] for c in half_b)
 
     resistance_25 = max(c["high"] for c in context_25)
     support_25 = min(c["low"] for c in context_25)
@@ -383,17 +368,15 @@ def analyze_30_candles(pair: str, candles: list):
     if range_height == 0:
         return None, "flat_range"
 
+    if high_b > high_a and low_b > low_a:
+        structure = "UP_STRUCTURE"
+    elif high_b < high_a and low_b < low_a:
+        structure = "DOWN_STRUCTURE"
+    else:
+        structure = "RANGE"
+
     sr_tolerance = range_height * 0.12
 
-    current_candle = trigger_5[-1]  # Bouji 30
-    prev_candle = trigger_5[-2]     # Bouji 29
-
-    uptrend = current_candle["close"] > ema_25
-    downtrend = current_candle["close"] < ema_25
-
-    # ==========================================================
-    # 2. FILTRE SEKIRITE YO
-    # ==========================================================
     colors_5 = [
         "GREEN" if c["close"] > c["open"] else ("RED" if c["close"] < c["open"] else "DOJI")
         for c in trigger_5
@@ -403,6 +386,9 @@ def analyze_30_candles(pair: str, candles: list):
         return None, "fatigue_4_green"
     if colors_5[-4:] == ["RED", "RED", "RED", "RED"]:
         return None, "fatigue_4_red"
+
+    current_candle = trigger_5[-1]
+    prev_candle = trigger_5[-2]
 
     c_open = current_candle["open"]
     c_close = current_candle["close"]
@@ -431,12 +417,7 @@ def analyze_30_candles(pair: str, candles: list):
     direction = None
     reason = ""
 
-    # ==========================================================
-    # 3. LOGIK DEKLANCHÈ A (BOUJI 26 - 30)
-    # ==========================================================
-
-    # A. KONFIGIRASYON CALL (VÈT)
-    if uptrend and is_green:
+    if structure == "UP_STRUCTURE" and is_green:
         bullish_engulfing = (
             prev_candle["close"] < prev_candle["open"]
             and c_close > prev_candle["open"]
@@ -447,52 +428,48 @@ def analyze_30_candles(pair: str, candles: list):
             if (resistance_25 - c_close) > (body * 0.6) or c_close > resistance_25:
                 signal = "CALL 🟢"
                 direction = "CALL"
-                reason = "Tandans Montan + Rebondisman/Engulfing sou Nivo Kle"
+                reason = "Estrikti Montan + Rebondisman/Engulfing sou Nivo Kle"
         elif last_3_green and upper_wick < (body * 0.4):
             signal = "CALL 🟢"
             direction = "CALL"
-            reason = "Kasir Kontinyasyon (3 Bouji Vèt Solid san rejè anlè)"
+            reason = "Kasir Kontinyasyon (3 Bouji Vèt Solid)"
 
-    # B. KONFIGIRASYON PUT (WOUJ)
-    if downtrend and is_red:
-        if not last_3_green:
-            bearish_engulfing = (
-                prev_candle["close"] > prev_candle["open"]
-                and c_close < prev_candle["open"]
-            )
-            strong_upper_wick = upper_wick > (body * 1.2) and lower_wick < body
+    if structure == "DOWN_STRUCTURE" and is_red and not last_3_green:
+        bearish_engulfing = (
+            prev_candle["close"] > prev_candle["open"]
+            and c_close < prev_candle["open"]
+        )
+        strong_upper_wick = upper_wick > (body * 1.2) and lower_wick < body
 
-            if near_resistance or near_midpoint or bearish_engulfing or strong_upper_wick:
-                if (c_close - support_25) > (body * 0.6) or c_close < support_25:
-                    signal = "PUT 🔴"
-                    direction = "PUT"
-                    reason = "Tandans Desandan + Rejè/Engulfing sou Nivo Kle"
-            elif last_3_red and lower_wick < (body * 0.4):
+        if near_resistance or near_midpoint or bearish_engulfing or strong_upper_wick:
+            if (c_close - support_25) > (body * 0.6) or c_close < support_25:
                 signal = "PUT 🔴"
                 direction = "PUT"
-                reason = "Kasir Kontinyasyon (3 Bouji Wouj Solid san rejè anba)"
+                reason = "Estrikti Desandan + Rejè/Engulfing sou Nivo Kle"
+        elif last_3_red and lower_wick < (body * 0.4):
+            signal = "PUT 🔴"
+            direction = "PUT"
+            reason = "Kasir Kontinyasyon (3 Bouji Wouj Solid)"
 
-    # C. S/R FLIP (REJÈ SOU REZISTANS OSWA LIY MITAN AK LONG MÈCH ANLÈ)
     if not signal and is_red and not last_3_green:
         if (near_resistance or near_midpoint) and upper_wick > (body * 1.3):
             signal = "PUT 🔴"
             direction = "PUT"
-            reason = "Rejè S/R Flip (Long mèch anlè sou Liy Rezistans/Mitan)"
+            reason = "Rejè S/R Flip (Long mèch anlè)"
 
-    # D. S/R FLIP (REBONDISMAN SOU SIPÒ OSWA LIY MITAN AK LONG MÈCH ANBA)
     if not signal and is_green and not last_3_red:
         if (near_support or near_midpoint) and lower_wick > (body * 1.3):
             signal = "CALL 🟢"
             direction = "CALL"
-            reason = "Rebondisman S/R Flip (Long mèch anba sou Liy Sipò/Mitan)"
+            reason = "Rebondisman S/R Flip (Long mèch anba)"
 
     if signal:
         return {
             "signal": signal,
             "direction": direction,
             "reason": reason,
+            "structure": structure,
             "ref_quote": c_close,
-            "ema_25": ema_25,
             "resistance_25": resistance_25,
             "support_25": support_25,
             "midpoint_25": midpoint_25,
@@ -504,11 +481,9 @@ def analyze_30_candles(pair: str, candles: list):
 def score_setup_quality(candles):
     if not candles or len(candles) < MIN_CANDLES:
         return 0.0
-
     signal_data, _ = analyze_30_candles("SCORE", candles)
     if signal_data:
         return 100.0
-
     last_25 = candles[-25:]
     hi = max(c["high"] for c in last_25)
     lo = min(c["low"] for c in last_25)
@@ -517,7 +492,7 @@ def score_setup_quality(candles):
 
 
 # =====================================================
-# OTCHARTS SYMBOLS & LIVE PAYOUT
+# OTCHARTS SYMBOLS, CANDLES & STREAM
 # =====================================================
 
 def get_eligible_symbols():
@@ -531,15 +506,12 @@ def get_eligible_symbols():
             continue
         if item.get("open") is False:
             continue
-
         try:
             payout = normalize_payout(item.get("payout", 0.0))
         except (TypeError, ValueError):
             continue
-
         if payout < MIN_PAYOUT:
             continue
-
         seen.add(symbol)
         eligible.append({"symbol": symbol, "payout": payout})
 
@@ -548,7 +520,7 @@ def get_eligible_symbols():
 
 
 def get_live_payout(symbol):
-    if is_symbol_503_blocked(symbol):
+    if is_symbol_blocked(symbol):
         return None
     try:
         data = api_get("/v1/symbols", params={"venue": VENUE})
@@ -563,12 +535,8 @@ def get_live_payout(symbol):
     return None
 
 
-# =====================================================
-# GET CANDLES
-# =====================================================
-
 def get_candles(symbol):
-    if is_symbol_503_blocked(symbol):
+    if is_symbol_blocked(symbol):
         return []
 
     data = api_get(
@@ -599,10 +567,6 @@ def get_candles(symbol):
     return parsed[-CANDLE_LIMIT:] if len(parsed) >= MIN_CANDLES else []
 
 
-# =====================================================
-# DOWNLOAD HISTORIES
-# =====================================================
-
 def download_all_histories(eligible):
     histories = {}
     ranked = []
@@ -631,13 +595,8 @@ def download_all_histories(eligible):
     return histories, ranked
 
 
-# =====================================================
-# REFRESH PAIRS
-# =====================================================
-
 def refresh_ranked_pairs(eligible, histories):
     ranked = []
-
     for item in eligible:
         sym = item["symbol"]
         if not is_clean_pair(sym):
@@ -656,19 +615,11 @@ def refresh_ranked_pairs(eligible, histories):
     return ranked or None
 
 
-# =====================================================
-# BUILD LIVE WINDOW
-# =====================================================
-
 def build_live_window(symbol, histories, current_bar):
     hist = histories.get(symbol, [])
     clean = [c for c in hist if c["time"] < current_bar["time"]]
     return clean[-(CANDLE_LIMIT - 1):] + [dict(current_bar)]
 
-
-# =====================================================
-# TRADE RESULT
-# =====================================================
 
 def finalize_pending_trade(pending, last_prices):
     sym = pending["symbol"]
@@ -687,10 +638,6 @@ def finalize_pending_trade(pending, last_prices):
     handle_trade_result(sym, pending["payout"], is_win, entry, exit_price)
     log(f"{sym}: estimated result {'WIN' if is_win else 'LOSS'}")
 
-
-# =====================================================
-# LIVE STREAM
-# =====================================================
 
 def run_live_stream(monitored, histories, current_bars, deadline):
     symbols = [x["symbol"] for x in monitored if is_clean_pair(x["symbol"])]
@@ -720,7 +667,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             return False
 
         payout_map[sym] = live_payout
-        payout = live_payout
         entry_ts = compute_entry_timestamp(bar_time)
 
         allowed, reason = can_send_signal(sym, entry_ts, commit=False)
@@ -729,7 +675,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             return False
 
         entry_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
-        msg = format_signal_message(sym, payout, entry_str, signal_data, quote)
+        msg = format_signal_message(sym, live_payout, entry_str, signal_data, quote)
 
         if not send_telegram_fn(msg, parse_mode="HTML"):
             return False
@@ -739,7 +685,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
 
         active_trade = {
             "symbol": sym,
-            "payout": payout,
+            "payout": live_payout,
             "direction": signal_data["direction"],
             "entry_time": entry_ts,
             "expiry_time": entry_ts + EXPIRATION,
@@ -747,10 +693,7 @@ def run_live_stream(monitored, histories, current_bars, deadline):
             "last_price": quote,
         }
 
-        log(
-            f"{sym}: FINAL {signal_data['direction']} payout={payout:.0f}% "
-            f"next candle {entry_str}"
-        )
+        log(f"{sym}: FINAL {signal_data['direction']} payout={live_payout:.0f}% next candle {entry_str}")
         return True
 
     log("Stream monitoring: " + ", ".join(symbols))
@@ -804,6 +747,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
                 continue
 
             symbol = data.get("symbol")
+            if is_symbol_blocked(symbol):
+                continue
             if connected_symbols and symbol not in connected_symbols:
                 continue
 
@@ -892,10 +837,6 @@ def run_live_stream(monitored, histories, current_bars, deadline):
     return "stop" if signals_sent >= MAX_SIGNALS_PER_RUN else "reconnect"
 
 
-# =====================================================
-# SYMBOL RETRY
-# =====================================================
-
 def fetch_eligible_with_retry(deadline):
     while True:
         try:
@@ -916,45 +857,39 @@ def fetch_eligible_with_retry(deadline):
 def main():
     global last_scan_time
 
-    log(f"{VERSION} starting | M1 | expiry 60s | min payout {MIN_PAYOUT:.0f}%")
+    log(f"{VERSION} starting | M1 | {EXPIRATION}s | Payout >= {MIN_PAYOUT:.0f}%")
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
+        log("Erè: OTCHARTS_API_KEY, TELEGRAM_TOKEN oswa TELEGRAM_CHAT_ID manke.")
         sys.exit(1)
 
     deadline = datetime.now(USER_TZ).timestamp() + MAX_WAIT_SECONDS
 
-    try:
-        eligible = fetch_eligible_with_retry(deadline)
-    except Exception as exc:
-        log(f"Unable to load eligible symbols: {exc}")
-        sys.exit(0)
-
+    eligible = fetch_eligible_with_retry(deadline)
     if not eligible:
-        log(f"No open OTC pairs with payout >= {MIN_PAYOUT:.0f}%")
-        sys.exit(0)
+        log("Pa gen okenn pè OTC ki disponib ak payout >= 92%.")
+        return
 
     histories, ranked = download_all_histories(eligible)
     if not ranked:
-        log("No usable candle history available")
-        sys.exit(0)
+        log("Pa gen okenn pè ki gen ase istwa 30 bouji.")
+        return
 
     active_limit = min(MAX_STREAM_PAIRS, len(ranked))
     current_bars = {}
     reconnects = 0
     last_scan_time = time.time()
 
-    log("Selected: " + ", ".join(f"{x['symbol']}({x['setup_score']})" for x in ranked[:active_limit]))
-
     while datetime.now(USER_TZ).timestamp() < deadline:
         try:
-            status = run_live_stream(ranked[:active_limit], histories, current_bars, deadline)
+            status = run_live_stream(
+                ranked[:active_limit], histories, current_bars, deadline
+            )
 
             if status == "stop":
                 break
 
             if status == "rescan":
-                log("Refreshing pair ranking...")
                 refreshed = refresh_ranked_pairs(eligible, histories)
                 if refreshed:
                     ranked = refreshed
@@ -965,14 +900,12 @@ def main():
 
             reconnects += 1
             if reconnects > MAX_RECONNECTS:
+                log("Limit rekoneksyon (MAX_RECONNECTS) atenn.")
                 break
-
-            wait = min(7.0, max(2.0, deadline - datetime.now(USER_TZ).timestamp()))
-            log(f"Stream disconnected; reconnecting in {wait:.1f}s")
-            time.sleep(wait)
+            time.sleep(2.0)
 
         except StreamBadRequestError as exc:
-            log(f"Stream rejected request: {exc}")
+            log(f"Stream 400 Bad Request: {exc}")
             if active_limit > 1:
                 active_limit -= 1
                 time.sleep(1.5)
@@ -983,24 +916,27 @@ def main():
             reconnects += 1
             if reconnects > MAX_RECONNECTS:
                 break
-            wait = min(exc.retry_after, max(0, deadline - datetime.now(USER_TZ).timestamp()))
+            wait = min(
+                exc.retry_after,
+                max(0.0, deadline - datetime.now(USER_TZ).timestamp())
+            )
             if wait <= 2:
                 break
-            log(f"Rate limited; waiting {wait}s")
+            log(f"Rate limit API (429); tann {wait:.0f}s")
             time.sleep(wait)
 
         except Exception as exc:
             reconnects += 1
-            log(f"Stream error: {exc}")
+            log(f"Erè stream: {exc}")
             if reconnects > MAX_RECONNECTS:
                 break
-            time.sleep(min(7.0, max(2.0, deadline - datetime.now(USER_TZ).timestamp())))
+            time.sleep(3.0)
 
-    log(f"{VERSION} finished")
+    log(f"{VERSION} fini.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log("Stopped by user")
+        log("Bot la kanpe manyèlman.")
