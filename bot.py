@@ -5,7 +5,9 @@ import time
 import logging
 import threading
 import requests
+import numpy as np
 import pandas as pd
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
@@ -19,10 +21,13 @@ BATCH_SECONDS = 120
 SIGNAL_SECONDS_LEFT = 10.0
 MAX_WAIT_SECONDS = 580
 MAX_STREAM_PAIRS = 5
+MAX_HISTORY_PAIRS = 12
 CANDLE_LIMIT = 50
 MIN_CANDLES = 35
-SYMBOLS_CACHE_TTL = 240.0
-HISTORY_WORKERS = 2
+SYMBOLS_CACHE_TTL = 14400.0
+SYMBOLS_CACHE_FILE = Path("symbols_cache.json")
+MAX_RATE_LIMIT_SLEEP = 120
+HISTORY_WORKERS = 1
 LOSS_COOLDOWN = 3600
 BLACKLIST = {"IRRUSD_otc", "GME_otc"}
 USER_TZ = timezone(timedelta(hours=-5))
@@ -78,7 +83,11 @@ def api_get(path, params=None, stream=False):
                 stream=stream,
             )
             if r.status_code == 429:
-                w = max(40, int(float(r.headers.get("Retry-After", 40))))
+                retry_hdr = r.headers.get("Retry-After", "40")
+                try:
+                    w = int(float(retry_hdr))
+                except ValueError:
+                    w = 40
                 r.close()
                 raise RateLimitError(w)
             r.raise_for_status()
@@ -90,7 +99,7 @@ def api_get(path, params=None, stream=False):
                 r.close()
             if attempt == 2:
                 raise
-            time.sleep(2.0)
+            time.sleep(1.5)
 
 
 def send_telegram(text):
@@ -122,6 +131,27 @@ def display_pair(sym):
     return s
 
 
+def load_disk_symbols():
+    if not SYMBOLS_CACHE_FILE.exists():
+        return None
+    try:
+        payload = json.loads(SYMBOLS_CACHE_FILE.read_text(encoding="utf-8"))
+        ts = float(payload.get("ts", 0))
+        data = payload.get("data", [])
+        if data and (time.time() - ts) < SYMBOLS_CACHE_TTL:
+            return ts, data
+    except Exception:
+        pass
+    return None
+
+
+def save_disk_symbols(ts, data):
+    try:
+        SYMBOLS_CACHE_FILE.write_text(json.dumps({"ts": ts, "data": data}), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def get_eligible_symbols():
     now = time.time()
     with _lock:
@@ -129,12 +159,22 @@ def get_eligible_symbols():
             raw = _sym_cache["data"]
         else:
             raw = None
+
     if raw is None:
-        data = api_get("/v1/symbols", params={"venue": VENUE})
-        raw = data.get("symbols", []) if isinstance(data, dict) else []
-        with _lock:
-            _sym_cache["ts"] = time.time()
-            _sym_cache["data"] = raw
+        disk = load_disk_symbols()
+        if disk is not None:
+            ts, raw = disk
+            with _lock:
+                _sym_cache["ts"] = ts
+                _sym_cache["data"] = raw
+        else:
+            data = api_get("/v1/symbols", params={"venue": VENUE})
+            raw = data.get("symbols", []) if isinstance(data, dict) else []
+            ts = time.time()
+            save_disk_symbols(ts, raw)
+            with _lock:
+                _sym_cache["ts"] = ts
+                _sym_cache["data"] = raw
 
     out = []
     for item in raw:
@@ -172,59 +212,75 @@ def get_candles(sym):
 
 
 def evaluate_price_action(candles, pair, payout, entry_str):
-    df = pd.DataFrame(candles).reset_index(drop=True)
-    if len(df) < MIN_CANDLES:
+    """
+    Motè Scanner Price Action Ekilibre (Vèsyon lejè san pandas DataFrame):
+    1. Gade 30 bouji pou Sipò/Rezistans
+    2. Gade 15 bouji pou Tandans (HH/HL oswa LH/LL)
+    3. Bloke sèlman 4 bouji menm koulè (fatige) & Doji (< 50% kò)
+    4. Aksepte: Rejè Pullback, Breakout Pwòp, oswa Kontinyasyon 2yèm/3yèm bouji
+    """
+    n = len(candles)
+    if n < 31:
         return None, None, 0.0
 
-    last4 = df.iloc[-4:]
-    if (last4["close"] > last4["open"]).all() or (last4["close"] < last4["open"]).all():
+    # 1. Bloke sèlman si deja gen 4 bouji menm koulè youn apre lòt (mouvman fatige)
+    last4 = candles[-4:]
+    if all(c["close"] > c["open"] for c in last4) or all(c["close"] < c["open"] for c in last4):
         return None, None, 0.0
 
-    w30 = df.iloc[-31:-1]
-    w15 = df.iloc[-16:-1]
-    last5 = df.iloc[-6:-1]
-    c_prev = df.iloc[-2]
-    c_curr = df.iloc[-1]
+    w30 = candles[-31:-1]
+    w15 = candles[-16:-1]
+    box = candles[-14:-2]
+    last5 = candles[-6:-1]
+
+    c_prev2 = candles[-3]
+    c_prev1 = candles[-2]
+    c_curr = candles[-1]
     price = float(c_curr["close"])
 
-    res_30 = float(w30["high"].max())
-    sup_30 = float(w30["low"].min())
+    # Nivo 30 bouji & Lokal 12 bouji
+    res_30 = max(c["high"] for c in w30)
+    sup_30 = min(c["low"] for c in w30)
     rng_30 = (res_30 - sup_30) + 1e-9
 
-    box = df.iloc[-15:-3]
-    res_loc = float(box["high"].max())
-    sup_loc = float(box["low"].min())
-    box_h = (res_loc - sup_loc) + 1e-9
+    res_loc = max(c["high"] for c in box)
+    sup_loc = min(c["low"] for c in box)
 
-    p1, p2 = w15.iloc[:7], w15.iloc[7:]
-    hh = float(p2["high"].max()) > float(p1["high"].max())
-    hl = float(p2["low"].min()) > float(p1["low"].min())
-    lh = float(p2["high"].max()) < float(p1["high"].max())
-    ll = float(p2["low"].min()) < float(p1["low"].min())
+    # Estrikti 15 bouji (Premye 7 vs Dènye 8)
+    p1, p2 = w15[:7], w15[7:]
+    hh = max(c["high"] for c in p2) > max(c["high"] for c in p1)
+    hl = min(c["low"] for c in p2) > min(c["low"] for c in p1)
+    lh = max(c["high"] for c in p2) < max(c["high"] for c in p1)
+    ll = min(c["low"] for c in p2) < min(c["low"] for c in p1)
 
+    # Anatomi bouji aktyèl la (alèje a Kò >= 50% ak Mèch <= 22%)
     c_hi, c_lo, c_op = float(c_curr["high"]), float(c_curr["low"]), float(c_curr["open"])
     c_rng = (c_hi - c_lo) + 1e-9
     body_pct = (abs(price - c_op) / c_rng) * 100.0
     top_w = ((c_hi - max(c_op, price)) / c_rng) * 100.0
     bot_w = ((min(c_op, price) - c_lo) / c_rng) * 100.0
 
-    p_op, p_cl = float(c_prev["open"]), float(c_prev["close"])
-    p_hi, p_lo = float(c_prev["high"]), float(c_prev["low"])
-    l5_mean = float(last5["close"].mean())
+    p1_op, p1_cl = float(c_prev1["open"]), float(c_prev1["close"])
+    p2_op, p2_cl = float(c_prev2["open"]), float(c_prev2["close"])
+    l5_mean = sum(c["close"] for c in last5) / len(last5)
 
-    if hh and hl and price > l5_mean and price > p_lo:
+    # --- CALL (HAUSSIER) ---
+    if (hh or hl) and price > l5_mean:
         room = (res_30 - price) / rng_30
-        clean = price > c_op and body_pct >= 62.0 and top_w <= 15.0
-        brk = price > res_loc and p_cl >= res_loc - box_h * 0.25
-        pbk = p_cl < p_op and price > p_hi
-        if clean and (room > 0.12 or price > res_30) and (brk or pbk):
-            lbl = "Kasir Rezistans (Breakout)" if brk else "Rejè Pullback Haussier"
-            sc = round(min(100.0, body_pct * 0.5 + max(0.0, room) * 40.0 + payout * 0.1), 1)
+        clean = (price > c_op) and (body_pct >= 50.0) and (top_w <= 22.0)
+
+        pullback_up = (p1_cl < p1_op) and (price > p1_op)
+        breakout_up = price > res_loc
+        cont_up = (p1_cl > p1_op) and (p2_cl < p2_op)
+
+        if clean and (room > 0.06 or price > res_30) and (pullback_up or breakout_up or cont_up):
+            lbl = "Kasir Rezistans" if breakout_up else ("Rejè Pullback" if pullback_up else "Kontinyasyon Vag")
+            sc = round(min(100.0, body_pct * 0.5 + max(0.0, room) * 35.0 + payout * 0.15), 1)
             msg = (
                 f"🤖 ROMARIO PRO — PRICE ACTION SCANNER 💎\n"
                 f"🟢 CALL | {display_pair(pair)} (Payout: {payout:.0f}%)\n"
                 f"⭐ Nòt Siyal: {sc}/100\n"
-                f"📊 Estrikti 30 Bouji: Haussier (HH + HL + Last5 OK)\n"
+                f"📊 Estrikti 30 Bouji: Haussier (Tandans Monte)\n"
                 f"🧱 Nivo 30m: Rezistans {res_30:.5f} | Sipò {sup_30:.5f}\n"
                 f"🕯️ Konfigirasyon: {lbl}\n"
                 f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anwo {top_w:.0f}%\n"
@@ -234,19 +290,23 @@ def evaluate_price_action(candles, pair, payout, entry_str):
             )
             return "CALL", msg, sc
 
-    if lh and ll and price < l5_mean and price < p_hi:
+    # --- PUT (BAISSIER) ---
+    if (lh or ll) and price < l5_mean:
         room = (price - sup_30) / rng_30
-        clean = price < c_op and body_pct >= 62.0 and bot_w <= 15.0
-        brk = price < sup_loc and p_cl <= sup_loc + box_h * 0.25
-        pbk = p_cl > p_op and price < p_lo
-        if clean and (room > 0.12 or price < sup_30) and (brk or pbk):
-            lbl = "Kasir Sipò (Breakout)" if brk else "Rejè Pullback Baissier"
-            sc = round(min(100.0, body_pct * 0.5 + max(0.0, room) * 40.0 + payout * 0.1), 1)
+        clean = (price < c_op) and (body_pct >= 50.0) and (bot_w <= 22.0)
+
+        pullback_dn = (p1_cl > p1_op) and (price < p1_op)
+        breakout_dn = price < sup_loc
+        cont_dn = (p1_cl < p1_op) and (p2_cl > p2_op)
+
+        if clean and (room > 0.06 or price < sup_30) and (pullback_dn or breakout_dn or cont_dn):
+            lbl = "Kasir Sipò" if breakout_dn else ("Rejè Pullback" if pullback_dn else "Kontinyasyon Vag")
+            sc = round(min(100.0, body_pct * 0.5 + max(0.0, room) * 35.0 + payout * 0.15), 1)
             msg = (
                 f"🤖 ROMARIO PRO — PRICE ACTION SCANNER 💎\n"
                 f"🔴 PUT | {display_pair(pair)} (Payout: {payout:.0f}%)\n"
                 f"⭐ Nòt Siyal: {sc}/100\n"
-                f"📊 Estrikti 30 Bouji: Baissier (LH + LL + Last5 OK)\n"
+                f"📊 Estrikti 30 Bouji: Baissier (Tandans Desann)\n"
                 f"🧱 Nivo 30m: Sipò {sup_30:.5f} | Rezistans {res_30:.5f}\n"
                 f"🕯️ Konfigirasyon: {lbl}\n"
                 f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anba {bot_w:.0f}%\n"
@@ -345,21 +405,28 @@ def main():
             eligible = get_eligible_symbols()
             break
         except RateLimitError as e:
+            if e.wait > MAX_RATE_LIMIT_SLEEP:
+                log(f"Rate limit active ({e.wait}s); exiting cleanly until reset")
+                sys.exit(0)
             log(f"Rate limit; waiting {e.wait}s")
             time.sleep(e.wait)
 
+    targets = eligible[:MAX_HISTORY_PAIRS]
     histories = {}
     with ThreadPoolExecutor(max_workers=HISTORY_WORKERS) as pool:
-        futs = {pool.submit(get_candles, x["symbol"]): x for x in eligible}
+        futs = {pool.submit(get_candles, x["symbol"]): x for x in targets}
         for f in as_completed(futs):
             try:
                 c = f.result()
                 if c:
                     histories[futs[f]["symbol"]] = c
+            except RateLimitError as e:
+                log(f"History rate limit ({e.wait}s); stopping history fetch")
+                break
             except Exception:
                 pass
 
-    ranked = [x for x in eligible if x["symbol"] in histories]
+    ranked = [x for x in targets if x["symbol"] in histories]
     log(f"Loaded {len(ranked)} active OTC markets")
     if not ranked:
         return
@@ -383,6 +450,9 @@ def main():
         try:
             stream_batch(syms, pmap, bars, batch_end)
         except RateLimitError as e:
+            if e.wait > MAX_RATE_LIMIT_SLEEP:
+                log(f"Stream rate limit ({e.wait}s); exiting cleanly")
+                return
             log(f"Stream rate limit; sleeping {e.wait}s")
             time.sleep(e.wait)
 
