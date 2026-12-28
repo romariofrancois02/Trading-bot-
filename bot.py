@@ -5,486 +5,753 @@ import time
 import logging
 import threading
 import requests
-import numpy as np
-import pandas as pd
-from pathlib import Path
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
-VERSION = "ROMARIO PRO — PRICE ACTION SCANNER 30"
+# ============================================================
+# ROMARIO CANDLE SCAN 15 — PURE PRICE ACTION
+# M1 | 15 CLOSED CANDLES | 60s EXPIRATION
+# Direct Telegram alert 10 seconds before next candle.
+# Manual alerts only — NO automatic trading.
+#
+# No EMA, RSI, ADX, HMA, Stochastic, POC, VWAP, ATR,
+# Keltner, AO, CMF, Aroon, Vortex, Elder, DPO or FVG indicators.
+# ============================================================
+
+VERSION = "ROMARIO CANDLE SCAN 15 — PURE PRICE ACTION"
+
 BASE_URL = "https://otcharts.com"
 VENUE = "otc"
+
 TIMEFRAME = 60
 EXPIRATION = 60
-MIN_PAYOUT = 88.0
-BATCH_SECONDS = 120
-SIGNAL_SECONDS_LEFT = 10.0
+CANDLE_LIMIT = 150
+ANALYSIS_CANDLES = 15
+MIN_HISTORY = 30
+
+MIN_PAYOUT = 92.0
+MAX_SIGNALS_PER_RUN = 1
 MAX_WAIT_SECONDS = 580
 MAX_STREAM_PAIRS = 5
-MAX_HISTORY_PAIRS = 12
-CANDLE_LIMIT = 50
-MIN_CANDLES = 35
-SYMBOLS_CACHE_TTL = 14400.0
-SYMBOLS_CACHE_FILE = Path("symbols_cache.json")
-MAX_RATE_LIMIT_SLEEP = 120
-HISTORY_WORKERS = 1
-LOSS_COOLDOWN = 3600
-BLACKLIST = {"IRRUSD_otc", "GME_otc"}
+MAX_RECONNECTS = 5
+RESCAN_INTERVAL = 120
+
+# Signal is sent when the live M1 candle has 8–12 seconds remaining.
+SIGNAL_SECONDS_MIN = 8
+SIGNAL_SECONDS_MAX = 12
+
+# Pure price-action decision thresholds.
+MIN_DIRECTION_SCORE = 6
+MIN_SCORE_MARGIN = 2
+SR_LOOKBACK = 10
+SR_PROXIMITY = 0.18  # fraction of recent 10-candle average range
+
+SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
+
+API_CONNECT_TIMEOUT = 4
+API_READ_TIMEOUT = 10
+TELEGRAM_ATTEMPTS = 3
+TELEGRAM_TIMEOUT = (2, 5)
+
 USER_TZ = timezone(timedelta(hours=-5))
 
 API_KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-_local = threading.local()
-_lock = threading.Lock()
-sent_candles = {}
-pair_cooldown = {}
-_sym_cache = {"ts": 0.0, "data": []}
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+_thread_local = threading.local()
+_state_lock = threading.Lock()
+sent_candles = set()
+symbol_503_until = {}
+last_scan_time = time.time()
 
 
-class RateLimitError(Exception):
-    def __init__(self, wait=40):
-        super().__init__("OTCharts rate limit")
-        self.wait = wait
+class StreamRateLimitError(Exception):
+    def __init__(self, message, retry_after=30):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
-def log(msg):
-    logging.info(msg)
+class StreamBadRequestError(Exception):
+    pass
 
 
-def norm_ts(ts):
-    t = int(float(ts))
-    return t // 1000 if t > 10_000_000_000 else t
+def log(message):
+    logging.info(message)
+
+
+def normalize_ts(ts):
+    ts = int(float(ts))
+    return ts // 1000 if ts > 10_000_000_000 else ts
 
 
 def get_session():
-    if not hasattr(_local, "s"):
-        _local.s = requests.Session()
-        _local.s.headers.update({
+    if not hasattr(_thread_local, "session"):
+        _thread_local.session = requests.Session()
+        _thread_local.session.headers.update({
             "Authorization": f"Bearer {API_KEY}",
-            "Accept": "application/json",
+            "User-Agent": "Romario-Candle-Scan-15/1.0",
+            "Accept": "application/json"
         })
-    return _local.s
+    return _thread_local.session
+
+
+def normalize_payout(raw_value):
+    payout = float(raw_value)
+    if 0.0 < payout <= 1.0:
+        payout *= 100.0
+    return payout
+
+
+def format_display_pair(symbol):
+    raw = str(symbol).strip()
+    suffix = ""
+    core = raw
+    if raw.lower().endswith("_otc") or raw.lower().endswith("-otc"):
+        core = raw[:-4]
+        suffix = "_otc"
+    clean = core.replace("/", "").replace("#", "")
+    if len(clean) == 6 and clean.isalpha() and not core.startswith("#"):
+        return f"{clean[:3].upper()}/{clean[3:].upper()}{suffix}"
+    return raw
+
+
+def format_price(value):
+    return f"{float(value):.8f}".rstrip("0").rstrip(".")
+
+
+def is_symbol_blocked(symbol):
+    s = str(symbol).strip()
+    if s in SKIP_SYMBOLS:
+        return True
+    with _state_lock:
+        until = symbol_503_until.get(s, 0.0)
+    return time.time() < until
+
+
+def register_symbol_503(symbol):
+    with _state_lock:
+        symbol_503_until[str(symbol).strip()] = time.time() + 1800
 
 
 def api_get(path, params=None, stream=False):
     url = BASE_URL + path
-    headers = {"Accept": "text/event-stream"} if stream else None
-    for attempt in range(1, 3):
-        r = None
+    symbol_param = (params or {}).get("symbol", "")
+    single_symbol = bool(symbol_param) and "," not in str(symbol_param)
+    attempts = 1 if stream else (2 if single_symbol else 4)
+    backoffs = (0.8, 1.5, 2.5)
+
+    for attempt in range(1, attempts + 1):
+        response = None
         try:
-            r = get_session().get(
+            response = get_session().get(
                 url,
                 params=params,
-                headers=headers,
-                timeout=(5, None if stream else 10),
-                stream=stream,
+                timeout=(API_CONNECT_TIMEOUT, None if stream else API_READ_TIMEOUT),
+                stream=stream
             )
-            if r.status_code == 429:
-                retry_hdr = r.headers.get("Retry-After", "40")
+            if stream and response.status_code == 400:
+                body = response.text[:200]
+                response.close()
+                raise StreamBadRequestError(f"400 Bad Request: {body}")
+            if response.status_code == 429:
                 try:
-                    w = int(float(retry_hdr))
-                except ValueError:
-                    w = 40
-                r.close()
-                raise RateLimitError(w)
-            r.raise_for_status()
-            return r if stream else r.json()
-        except RateLimitError:
+                    wait = max(25, int(float(response.headers.get("Retry-After", 30))))
+                except (TypeError, ValueError):
+                    wait = 30
+                response.close()
+                raise StreamRateLimitError("OTCharts rate limit", wait)
+            if response.status_code in (502, 503, 504):
+                status = response.status_code
+                response.close()
+                if status == 503 and single_symbol:
+                    register_symbol_503(symbol_param)
+                    raise RuntimeError(f"503 for {symbol_param}; 30-minute cooldown")
+                if attempt < attempts:
+                    time.sleep(backoffs[min(attempt - 1, len(backoffs) - 1)])
+                    continue
+                raise RuntimeError(f"OTCharts HTTP {status}")
+            response.raise_for_status()
+            return response if stream else response.json()
+        except (StreamRateLimitError, StreamBadRequestError):
             raise
         except Exception:
-            if r is not None:
-                r.close()
-            if attempt == 2:
+            if response is not None:
+                response.close()
+            if attempt >= attempts:
                 raise
-            time.sleep(1.5)
+            time.sleep(backoffs[min(attempt - 1, len(backoffs) - 1)])
+    raise RuntimeError("OTCharts request failed")
 
 
-def send_telegram(text):
+def send_telegram(message):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Telegram credentials missing")
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    try:
-        r = requests.post(
-            url,
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": str(text)},
-            timeout=6,
-        )
-        if not r.ok:
-            log(f"Telegram HTTP {r.status_code}: {r.text[:200]}")
-        return r.ok
-    except Exception as e:
-        log(f"Telegram error: {e}")
-        return False
+    for _ in range(TELEGRAM_ATTEMPTS):
+        response = None
+        try:
+            response = requests.post(
+                url,
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": str(message)},
+                timeout=TELEGRAM_TIMEOUT
+            )
+            if response.ok:
+                return True
+            log(f"Telegram HTTP {response.status_code}: {response.text[:200]}")
+        except Exception as exc:
+            log(f"Telegram error: {exc}")
+        finally:
+            if response is not None:
+                response.close()
+        time.sleep(0.5)
+    return False
 
 
-def display_pair(sym):
-    s = str(sym).strip()
-    suf = "_otc" if s.lower().endswith("_otc") else ""
-    core = s[:-4] if suf else s
-    clean = core.replace("/", "").replace("#", "")
-    if len(clean) == 6 and clean.isalpha() and not core.startswith("#"):
-        return f"{clean[:3].upper()}/{clean[3:].upper()}{suf}"
-    return s
+def candle_direction(c):
+    if c["close"] > c["open"]:
+        return "CALL"
+    if c["close"] < c["open"]:
+        return "PUT"
+    return "FLAT"
 
 
-def load_disk_symbols():
-    if not SYMBOLS_CACHE_FILE.exists():
-        return None
-    try:
-        payload = json.loads(SYMBOLS_CACHE_FILE.read_text(encoding="utf-8"))
-        ts = float(payload.get("ts", 0))
-        data = payload.get("data", [])
-        if data and (time.time() - ts) < SYMBOLS_CACHE_TTL:
-            return ts, data
-    except Exception:
-        pass
-    return None
+def candle_parts(c):
+    full_range = max(c["high"] - c["low"], 1e-12)
+    body = abs(c["close"] - c["open"])
+    upper = max(0.0, c["high"] - max(c["open"], c["close"]))
+    lower = max(0.0, min(c["open"], c["close"]) - c["low"])
+    return {
+        "range": full_range,
+        "body": body,
+        "body_ratio": body / full_range,
+        "upper_wick": upper,
+        "lower_wick": lower,
+        "upper_ratio": upper / full_range,
+        "lower_ratio": lower / full_range,
+    }
 
 
-def save_disk_symbols(ts, data):
-    try:
-        SYMBOLS_CACHE_FILE.write_text(json.dumps({"ts": ts, "data": data}), encoding="utf-8")
-    except Exception:
-        pass
+def analyze_price_action(candles):
+    """
+    Analyze exactly the latest 15 CLOSED candles.
+    Score is a rule-based price-action score, NOT a win probability.
+    """
+    if len(candles) < ANALYSIS_CANDLES:
+        return None, "not_enough_closed_candles"
+
+    cs = candles[-ANALYSIS_CANDLES:]
+    last = cs[-1]
+    previous = cs[-2]
+    parts = [candle_parts(c) for c in cs]
+    last_parts = parts[-1]
+
+    call_score = 0
+    put_score = 0
+    reasons = []
+
+    # 1) Overall structure: compare recent swing zones.
+    older = cs[:7]
+    newer = cs[7:]
+    old_high = max(c["high"] for c in older)
+    old_low = min(c["low"] for c in older)
+    new_high = max(c["high"] for c in newer)
+    new_low = min(c["low"] for c in newer)
+
+    if new_high > old_high and new_low > old_low:
+        call_score += 2
+        reasons.append("structure higher highs/lows")
+    elif new_high < old_high and new_low < old_low:
+        put_score += 2
+        reasons.append("structure lower highs/lows")
+
+    # 2) Recent candle pressure (last five closed candles).
+    recent = cs[-5:]
+    call_bodies = sum(
+        abs(c["close"] - c["open"]) for c in recent if candle_direction(c) == "CALL"
+    )
+    put_bodies = sum(
+        abs(c["close"] - c["open"]) for c in recent if candle_direction(c) == "PUT"
+    )
+    if call_bodies > put_bodies * 1.25:
+        call_score += 2
+        reasons.append("buyers' body pressure")
+    elif put_bodies > call_bodies * 1.25:
+        put_score += 2
+        reasons.append("sellers' body pressure")
+
+    # 3) Last two candle pattern: engulfing.
+    prev_top = max(previous["open"], previous["close"])
+    prev_bottom = min(previous["open"], previous["close"])
+    last_top = max(last["open"], last["close"])
+    last_bottom = min(last["open"], last["close"])
+
+    if (candle_direction(previous) == "PUT"
+            and candle_direction(last) == "CALL"
+            and last_top >= prev_top and last_bottom <= prev_bottom):
+        call_score += 2
+        reasons.append("bullish body engulfing")
+    elif (candle_direction(previous) == "CALL"
+            and candle_direction(last) == "PUT"
+            and last_top >= prev_top and last_bottom <= prev_bottom):
+        put_score += 2
+        reasons.append("bearish body engulfing")
+
+    # 4) Rejection wick on the last closed candle.
+    if last_parts["lower_wick"] >= max(last_parts["body"] * 1.5, 1e-12) and last_parts["lower_ratio"] >= 0.35:
+        call_score += 2
+        reasons.append("lower-wick rejection")
+    if last_parts["upper_wick"] >= max(last_parts["body"] * 1.5, 1e-12) and last_parts["upper_ratio"] >= 0.35:
+        put_score += 2
+        reasons.append("upper-wick rejection")
+
+    # 5) Close location within candle range.
+    close_location = (last["close"] - last["low"]) / max(last["high"] - last["low"], 1e-12)
+    if close_location >= 0.80 and candle_direction(last) == "CALL":
+        call_score += 1
+        reasons.append("strong bullish close")
+    elif close_location <= 0.20 and candle_direction(last) == "PUT":
+        put_score += 1
+        reasons.append("strong bearish close")
+
+    # 6) Breakout: last close beyond the prior 10-candle range.
+    prior = cs[-11:-1]
+    prior_high = max(c["high"] for c in prior)
+    prior_low = min(c["low"] for c in prior)
+    if last["close"] > prior_high:
+        call_score += 2
+        reasons.append("close above recent resistance")
+    elif last["close"] < prior_low:
+        put_score += 2
+        reasons.append("close below recent support")
+
+    # 7) Support/resistance proximity and rejection caution.
+    recent_ranges = [p["range"] for p in parts[-SR_LOOKBACK:]]
+    avg_range = sum(recent_ranges) / max(len(recent_ranges), 1)
+    support = min(c["low"] for c in cs[-SR_LOOKBACK:])
+    resistance = max(c["high"] for c in cs[-SR_LOOKBACK:])
+    near_support = (last["close"] - support) <= avg_range * SR_PROXIMITY
+    near_resistance = (resistance - last["close"]) <= avg_range * SR_PROXIMITY
+
+    # Do not chase into nearby opposing levels.
+    if near_resistance:
+        put_score += 1 if last_parts["upper_ratio"] > 0.20 else 0
+        if last_parts["upper_ratio"] > 0.20:
+            reasons.append("resistance rejection risk for CALL")
+    if near_support:
+        call_score += 1 if last_parts["lower_ratio"] > 0.20 else 0
+        if last_parts["lower_ratio"] > 0.20:
+            reasons.append("support rejection risk for PUT")
+
+    # 8) Short-term sequence, last 3 closed candles.
+    dirs = [candle_direction(c) for c in cs[-3:]]
+    if dirs.count("CALL") == 3:
+        call_score += 1
+        reasons.append("three bullish closes")
+    elif dirs.count("PUT") == 3:
+        put_score += 1
+        reasons.append("three bearish closes")
+
+    # Avoid calling a directional prediction when the final candle is tiny/doji.
+    tiny_last = last_parts["body_ratio"] < 0.12
+
+    if tiny_last:
+        return None, "last_closed_candle_indecision"
+
+    if call_score >= MIN_DIRECTION_SCORE and call_score - put_score >= MIN_SCORE_MARGIN:
+        direction = "CALL"
+    elif put_score >= MIN_DIRECTION_SCORE and put_score - call_score >= MIN_SCORE_MARGIN:
+        direction = "PUT"
+    else:
+        return None, f"price_action_not_clear (CALL {call_score} / PUT {put_score})"
+
+    # A strong opposing rejection at nearby S/R blocks chasing the move.
+    if direction == "CALL" and near_resistance and last_parts["upper_ratio"] >= 0.35:
+        return None, "blocked_call_near_resistance_rejection"
+    if direction == "PUT" and near_support and last_parts["lower_ratio"] >= 0.35:
+        return None, "blocked_put_near_support_rejection"
+
+    total = call_score + put_score
+    margin = abs(call_score - put_score)
+    grade = "HIGH" if margin >= 5 and max(call_score, put_score) >= 9 else "MEDIUM"
+
+    details = {
+        "direction": direction,
+        "call_score": call_score,
+        "put_score": put_score,
+        "grade": grade,
+        "reasons": reasons[:6],
+        "support": support,
+        "resistance": resistance,
+        "last_close": last["close"],
+        "candles_used": ANALYSIS_CANDLES,
+        "candle_time": last["time"],
+    }
+    return details, "ok"
+
+
+def format_signal(symbol, payout, entry_ts, analysis):
+    entry_str = datetime.fromtimestamp(entry_ts, tz=USER_TZ).strftime("%I:%M:%S %p")
+    emoji = "🟢" if analysis["direction"] == "CALL" else "🔴"
+    reason_text = "\n".join(f"• {r}" for r in analysis["reasons"]) or "• Price-action structure"
+    return (
+        f"🕯️ {VERSION}\n"
+        f"{emoji} {analysis['direction']} | {format_display_pair(symbol)}\n"
+        f"💰 Payout: {payout:.0f}%\n"
+        f"⏱️ M1 | Expiration: 60s\n"
+        f"🔎 Bouji fèmen analize: 15\n"
+        f"📊 Price action: {analysis['grade']}\n"
+        f"🟢 CALL score: {analysis['call_score']} | 🔴 PUT score: {analysis['put_score']}\n"
+        f"📍 Support: {format_price(analysis['support'])}\n"
+        f"📍 Resistance: {format_price(analysis['resistance'])}\n"
+        f"🧠 Sa analiz la jwenn:\n{reason_text}\n"
+        f"🎯 Entry: {entry_str} UTC-5\n"
+        f"⚠️ Score la pa yon win-rate ni garanti. Alèt manyèl sèlman."
+    )
 
 
 def get_eligible_symbols():
-    now = time.time()
-    with _lock:
-        if _sym_cache["data"] and (now - _sym_cache["ts"]) < SYMBOLS_CACHE_TTL:
-            raw = _sym_cache["data"]
-        else:
-            raw = None
-
-    if raw is None:
-        disk = load_disk_symbols()
-        if disk is not None:
-            ts, raw = disk
-            with _lock:
-                _sym_cache["ts"] = ts
-                _sym_cache["data"] = raw
-        else:
-            data = api_get("/v1/symbols", params={"venue": VENUE})
-            raw = data.get("symbols", []) if isinstance(data, dict) else []
-            ts = time.time()
-            save_disk_symbols(ts, raw)
-            with _lock:
-                _sym_cache["ts"] = ts
-                _sym_cache["data"] = raw
-
-    out = []
-    for item in raw:
-        sym = (item.get("symbol") or "").strip()
-        if not sym or sym in BLACKLIST or item.get("open") is False:
+    data = api_get("/v1/symbols", params={"venue": VENUE})
+    eligible, seen = [], set()
+    for item in data.get("symbols", []):
+        symbol = (item.get("symbol") or "").strip()
+        if not symbol or symbol in seen or is_symbol_blocked(symbol):
             continue
-        p = float(item.get("payout", 0) or 0)
-        if 0 < p <= 1:
-            p *= 100.0
-        if p >= MIN_PAYOUT:
-            out.append({"symbol": sym, "payout": p})
-    out.sort(key=lambda x: (-x["payout"], x["symbol"]))
-    return out
+        if item.get("open") is False:
+            continue
+        try:
+            payout = normalize_payout(item.get("payout", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if payout < MIN_PAYOUT:
+            continue
+        seen.add(symbol)
+        eligible.append({"symbol": symbol, "payout": payout})
+    eligible.sort(key=lambda x: (-x["payout"], x["symbol"]))
+    return eligible
 
 
-def get_candles(sym):
-    data = api_get(
-        "/v1/candles",
-        params={"venue": VENUE, "symbol": sym, "tf": TIMEFRAME, "limit": CANDLE_LIMIT},
-    )
-    rows = []
+def get_live_payout(symbol):
+    if is_symbol_blocked(symbol):
+        return None
+    data = api_get("/v1/symbols", params={"venue": VENUE})
+    for item in data.get("symbols", []):
+        if (item.get("symbol") or "").strip() == symbol:
+            if item.get("open") is False:
+                return 0.0
+            try:
+                return normalize_payout(item.get("payout", 0.0))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def get_candles(symbol, limit=CANDLE_LIMIT):
+    if is_symbol_blocked(symbol):
+        return []
+    data = api_get("/v1/candles", params={
+        "venue": VENUE, "symbol": symbol, "tf": TIMEFRAME, "limit": limit
+    })
+    parsed = []
     for c in data.get("candles", []):
         try:
-            rows.append({
-                "time": norm_ts(c["time"]),
+            parsed.append({
+                "time": normalize_ts(c["time"]),
                 "open": float(c["open"]),
                 "high": float(c["high"]),
                 "low": float(c["low"]),
                 "close": float(c["close"]),
+                "volume": float(c.get("volume", 0) or 0),
             })
-        except Exception:
+        except (KeyError, TypeError, ValueError):
             continue
-    rows.sort(key=lambda x: x["time"])
-    return rows[-CANDLE_LIMIT:] if len(rows) >= MIN_CANDLES else []
+    parsed.sort(key=lambda x: x["time"])
+    return parsed[-limit:]
 
 
-def evaluate_price_action(candles, pair, payout, entry_str):
-    """
-    Motè Scanner Price Action Ekilibre (Vèsyon lejè san pandas DataFrame):
-    1. Gade 30 bouji pou Sipò/Rezistans
-    2. Gade 15 bouji pou Tandans (HH/HL oswa LH/LL)
-    3. Bloke sèlman 4 bouji menm koulè (fatige) & Doji (< 50% kò)
-    4. Aksepte: Rejè Pullback, Breakout Pwòp, oswa Kontinyasyon 2yèm/3yèm bouji
-    """
-    n = len(candles)
-    if n < 31:
-        return None, None, 0.0
+def download_histories(eligible):
+    histories, ranked = {}, []
 
-    # 1. Bloke sèlman si deja gen 4 bouji menm koulè youn apre lòt (mouvman fatige)
-    last4 = candles[-4:]
-    if all(c["close"] > c["open"] for c in last4) or all(c["close"] < c["open"] for c in last4):
-        return None, None, 0.0
+    def fetch(item):
+        candles = get_candles(item["symbol"])
+        # Only closed candles are used. The current minute is excluded.
+        current_bucket = int(time.time()) // TIMEFRAME * TIMEFRAME
+        closed = [c for c in candles if c["time"] < current_bucket]
+        analysis, _ = analyze_price_action(closed)
+        quality = 0
+        if analysis:
+            quality = max(analysis["call_score"], analysis["put_score"])
+        return item, closed, quality
 
-    w30 = candles[-31:-1]
-    w15 = candles[-16:-1]
-    box = candles[-14:-2]
-    last5 = candles[-6:-1]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {pool.submit(fetch, item): item for item in eligible}
+        for future in as_completed(futures):
+            try:
+                item, candles, quality = future.result()
+                if len(candles) >= MIN_HISTORY:
+                    histories[item["symbol"]] = candles[-CANDLE_LIMIT:]
+                    row = dict(item)
+                    row["quality"] = quality
+                    ranked.append(row)
+            except Exception as exc:
+                log(f"History error {futures[future]['symbol']}: {exc}")
 
-    c_prev2 = candles[-3]
-    c_prev1 = candles[-2]
-    c_curr = candles[-1]
-    price = float(c_curr["close"])
-
-    # Nivo 30 bouji & Lokal 12 bouji
-    res_30 = max(c["high"] for c in w30)
-    sup_30 = min(c["low"] for c in w30)
-    rng_30 = (res_30 - sup_30) + 1e-9
-
-    res_loc = max(c["high"] for c in box)
-    sup_loc = min(c["low"] for c in box)
-
-    # Estrikti 15 bouji (Premye 7 vs Dènye 8)
-    p1, p2 = w15[:7], w15[7:]
-    hh = max(c["high"] for c in p2) > max(c["high"] for c in p1)
-    hl = min(c["low"] for c in p2) > min(c["low"] for c in p1)
-    lh = max(c["high"] for c in p2) < max(c["high"] for c in p1)
-    ll = min(c["low"] for c in p2) < min(c["low"] for c in p1)
-
-    # Anatomi bouji aktyèl la (alèje a Kò >= 50% ak Mèch <= 22%)
-    c_hi, c_lo, c_op = float(c_curr["high"]), float(c_curr["low"]), float(c_curr["open"])
-    c_rng = (c_hi - c_lo) + 1e-9
-    body_pct = (abs(price - c_op) / c_rng) * 100.0
-    top_w = ((c_hi - max(c_op, price)) / c_rng) * 100.0
-    bot_w = ((min(c_op, price) - c_lo) / c_rng) * 100.0
-
-    p1_op, p1_cl = float(c_prev1["open"]), float(c_prev1["close"])
-    p2_op, p2_cl = float(c_prev2["open"]), float(c_prev2["close"])
-    l5_mean = sum(c["close"] for c in last5) / len(last5)
-
-    # --- CALL (HAUSSIER) ---
-    if (hh or hl) and price > l5_mean:
-        room = (res_30 - price) / rng_30
-        clean = (price > c_op) and (body_pct >= 50.0) and (top_w <= 22.0)
-
-        pullback_up = (p1_cl < p1_op) and (price > p1_op)
-        breakout_up = price > res_loc
-        cont_up = (p1_cl > p1_op) and (p2_cl < p2_op)
-
-        if clean and (room > 0.06 or price > res_30) and (pullback_up or breakout_up or cont_up):
-            lbl = "Kasir Rezistans" if breakout_up else ("Rejè Pullback" if pullback_up else "Kontinyasyon Vag")
-            sc = round(min(100.0, body_pct * 0.5 + max(0.0, room) * 35.0 + payout * 0.15), 1)
-            msg = (
-                f"🤖 ROMARIO PRO — PRICE ACTION SCANNER 💎\n"
-                f"🟢 CALL | {display_pair(pair)} (Payout: {payout:.0f}%)\n"
-                f"⭐ Nòt Siyal: {sc}/100\n"
-                f"📊 Estrikti 30 Bouji: Haussier (Tandans Monte)\n"
-                f"🧱 Nivo 30m: Rezistans {res_30:.5f} | Sipò {sup_30:.5f}\n"
-                f"🕯️ Konfigirasyon: {lbl}\n"
-                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anwo {top_w:.0f}%\n"
-                f"🎯 Kot Referans: {price:.5f}\n"
-                f"⏭️ Next Candle: {entry_str} (60s | UTC-5)\n"
-                f"⚠️ Analiz teknik Price Action, pa garanti WIN."
-            )
-            return "CALL", msg, sc
-
-    # --- PUT (BAISSIER) ---
-    if (lh or ll) and price < l5_mean:
-        room = (price - sup_30) / rng_30
-        clean = (price < c_op) and (body_pct >= 50.0) and (bot_w <= 22.0)
-
-        pullback_dn = (p1_cl > p1_op) and (price < p1_op)
-        breakout_dn = price < sup_loc
-        cont_dn = (p1_cl < p1_op) and (p2_cl > p2_op)
-
-        if clean and (room > 0.06 or price < sup_30) and (pullback_dn or breakout_dn or cont_dn):
-            lbl = "Kasir Sipò" if breakout_dn else ("Rejè Pullback" if pullback_dn else "Kontinyasyon Vag")
-            sc = round(min(100.0, body_pct * 0.5 + max(0.0, room) * 35.0 + payout * 0.15), 1)
-            msg = (
-                f"🤖 ROMARIO PRO — PRICE ACTION SCANNER 💎\n"
-                f"🔴 PUT | {display_pair(pair)} (Payout: {payout:.0f}%)\n"
-                f"⭐ Nòt Siyal: {sc}/100\n"
-                f"📊 Estrikti 30 Bouji: Baissier (Tandans Desann)\n"
-                f"🧱 Nivo 30m: Sipò {sup_30:.5f} | Rezistans {res_30:.5f}\n"
-                f"🕯️ Konfigirasyon: {lbl}\n"
-                f"📐 Anatomi Bouji: Kò {body_pct:.0f}% | Mèch Anba {bot_w:.0f}%\n"
-                f"🎯 Kot Referans: {price:.5f}\n"
-                f"⏭️ Next Candle: {entry_str} (60s | UTC-5)\n"
-                f"⚠️ Analiz teknik Price Action, pa garanti WIN."
-            )
-            return "PUT", msg, sc
-
-    return None, None, 0.0
+    ranked.sort(key=lambda x: (-x["quality"], -x["payout"], x["symbol"]))
+    return histories, ranked
 
 
-def upsert_tick(series, sym, ts, price):
-    bucket = (ts // TIMEFRAME) * TIMEFRAME
-    arr = series.setdefault(sym, [])
-    if not arr or arr[-1]["time"] < bucket:
-        arr.append({
-            "time": bucket,
-            "open": price,
-            "high": price,
-            "low": price,
-            "close": price,
-        })
-        if len(arr) > CANDLE_LIMIT:
-            del arr[:-CANDLE_LIMIT]
-    elif arr[-1]["time"] == bucket:
-        c = arr[-1]
-        c["high"] = max(c["high"], price)
-        c["low"] = min(c["low"], price)
-        c["close"] = price
-    return bucket
+def send_direct_signal(symbol, bar_time, payout, analysis):
+    entry_ts = int(bar_time) + TIMEFRAME
+    key = (symbol, entry_ts)
+    with _state_lock:
+        if key in sent_candles:
+            return False
+    live_payout = get_live_payout(symbol)
+    if live_payout is None or live_payout < MIN_PAYOUT:
+        log(f"{symbol}: signal skipped; live payout unavailable/below minimum")
+        return False
+    message = format_signal(symbol, live_payout, entry_ts, analysis)
+    if not send_telegram(message):
+        return False
+    with _state_lock:
+        sent_candles.add(key)
+    log(f"DIRECT {analysis['direction']} sent: {symbol}, entry={entry_ts}")
+    return True
 
 
-def _consume_stream(resp, pmap, series, batch_end):
-    for raw_line in resp.iter_lines(decode_unicode=True):
-        now_ts = time.time()
-        if now_ts >= batch_end:
-            break
-        if not raw_line or not raw_line.startswith("data:"):
-            continue
-        payload = raw_line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            ev = json.loads(payload)
-        except Exception:
-            continue
+def run_live_stream(monitored, histories, current_bars, deadline):
+    symbols = [x["symbol"] for x in monitored if not is_symbol_blocked(x["symbol"])]
+    if not symbols:
+        return "rescan"
 
-        sym = (ev.get("symbol") or "").strip()
-        if sym not in pmap:
-            continue
-        raw_price = ev.get("price", ev.get("close"))
-        if raw_price is None:
-            continue
-        price = float(raw_price)
-        ts = norm_ts(ev.get("time") or now_ts)
+    payout_map = {x["symbol"]: x["payout"] for x in monitored}
+    response = api_get(
+        "/v1/stream",
+        params={"venue": VENUE, "symbol": ",".join(symbols)},
+        stream=True
+    )
+    connected_symbols = set()
+    signals_sent = 0
+    last_eval_key = set()
+    event_name = ""
 
-        bucket = upsert_tick(series, sym, ts, price)
-        secs_left = (bucket + TIMEFRAME) - now_ts
-        if 0 < secs_left <= SIGNAL_SECONDS_LEFT:
-            if sent_candles.get(sym) == bucket:
-                continue
-            candles = series.get(sym, [])
-            if len(candles) < MIN_CANDLES:
-                continue
-            next_dt = datetime.fromtimestamp(bucket + TIMEFRAME, tz=USER_TZ)
-            entry_str = next_dt.strftime("%H:%M:%S")
-            sig, msg, sc = evaluate_price_action(candles, sym, pmap[sym], entry_str)
-            if sig:
-                sent_candles[sym] = bucket
-                log(f"Signal {sig} {sym} score={sc}")
-                send_telegram(msg)
-
-
-def stream_batch(syms, pmap, series, batch_end):
-    params = {"venue": VENUE, "symbol": ",".join(syms), "tf": TIMEFRAME}
-    resp = None
     try:
-        resp = api_get("/v1/stream", params=params, stream=True)
-        _consume_stream(resp, pmap, series, batch_end)
-    except RateLimitError:
-        raise
-    except requests.HTTPError as e:
-        code = e.response.status_code if e.response is not None else "?"
-        body = ""
-        if e.response is not None:
+        for raw_line in response.iter_lines(decode_unicode=True, chunk_size=1):
+            now = datetime.now(USER_TZ).timestamp()
+
+            if signals_sent >= MAX_SIGNALS_PER_RUN:
+                return "stop"
+            if now >= deadline:
+                return "stop"
+            if time.time() - last_scan_time >= RESCAN_INTERVAL:
+                return "rescan"
+
+            if not raw_line:
+                event_name = ""
+                continue
+            line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, bytes) else raw_line.strip()
+            if not line or line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
             try:
-                body = e.response.text[:200]
-            except Exception:
-                pass
-        log(f"Stream HTTP {code} (batch): {body}")
-        # Fallback 1-pa-1 pou premye pè si pakèt la refize (pa egzanp senbòl #)
-        if len(syms) > 1:
-            one_resp = None
+                data = json.loads(line[5:].strip())
+            except json.JSONDecodeError:
+                continue
+
+            if event_name == "connected":
+                connected_symbols = set(data.get("symbols", []))
+                continue
+            if event_name != "tick":
+                continue
+
+            symbol = data.get("symbol")
+            if symbol not in payout_map:
+                continue
+            if connected_symbols and symbol not in connected_symbols:
+                continue
+
             try:
-                one_resp = api_get(
-                    "/v1/stream",
-                    params={"venue": VENUE, "symbol": syms[0], "tf": TIMEFRAME},
-                    stream=True,
+                price = float(data["price"])
+                feed_time = normalize_ts(data["time"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            bucket = (feed_time // TIMEFRAME) * TIMEFRAME
+
+            if symbol not in current_bars:
+                hist = histories.get(symbol, [])
+                # Remove API candle for the currently forming minute.
+                histories[symbol] = [c for c in hist if c["time"] < bucket]
+                matching = [c for c in hist if c["time"] == bucket]
+                base = matching[-1] if matching else None
+                current_bars[symbol] = {
+                    "time": bucket,
+                    "open": base["open"] if base else price,
+                    "high": max(base["high"], price) if base else price,
+                    "low": min(base["low"], price) if base else price,
+                    "close": price,
+                }
+                continue
+
+            current = current_bars[symbol]
+
+            if bucket > current["time"]:
+                # Previous live candle has now closed; append it once.
+                closed_bar = {
+                    "time": current["time"],
+                    "open": current["open"],
+                    "high": current["high"],
+                    "low": current["low"],
+                    "close": current["close"],
+                    "volume": 0.0,
+                }
+                histories.setdefault(symbol, []).append(closed_bar)
+                histories[symbol] = histories[symbol][-CANDLE_LIMIT:]
+                current_bars[symbol] = {
+                    "time": bucket, "open": price, "high": price,
+                    "low": price, "close": price
+                }
+                current = current_bars[symbol]
+
+            elif bucket < current["time"]:
+                # Ignore out-of-order/late ticks.
+                continue
+            else:
+                current["high"] = max(current["high"], price)
+                current["low"] = min(current["low"], price)
+                current["close"] = price
+
+            seconds_left = (current["time"] + TIMEFRAME) - feed_time
+
+            if SIGNAL_SECONDS_MIN <= seconds_left <= SIGNAL_SECONDS_MAX:
+                eval_key = (symbol, current["time"])
+                if eval_key in last_eval_key:
+                    continue
+                last_eval_key.add(eval_key)
+
+                closed_history = histories.get(symbol, [])
+                if len(closed_history) < ANALYSIS_CANDLES:
+                    log(f"{symbol}: not enough closed candles for 15-candle scan")
+                    continue
+
+                analysis, diagnostic = analyze_price_action(closed_history)
+                log(
+                    f"{symbol} | {int(seconds_left)}s left | "
+                    f"{diagnostic} | "
+                    f"{analysis if analysis else 'NO SIGNAL'}"
                 )
-                _consume_stream(one_resp, pmap, series, batch_end)
-            except RateLimitError:
-                raise
-            except Exception as fe:
-                log(f"Stream fallback error ({syms[0]}): {fe}")
-            finally:
-                if one_resp is not None:
-                    one_resp.close()
-    except Exception as e:
-        log(f"Stream error: {e}")
+                if not analysis:
+                    continue
+
+                if send_direct_signal(symbol, current["time"], payout_map[symbol], analysis):
+                    signals_sent += 1
+                    return "stop"
+
     finally:
-        if resp is not None:
-            resp.close()
+        response.close()
+
+    return "reconnect"
+
+
+def fetch_eligible_with_retry(deadline):
+    while True:
+        try:
+            return get_eligible_symbols()
+        except Exception as exc:
+            remaining = deadline - datetime.now(USER_TZ).timestamp()
+            if remaining <= 3:
+                raise
+            log(f"Symbol list error: {exc}; retrying")
+            time.sleep(min(4.0, max(1.0, remaining - 1.0)))
 
 
 def main():
-    if not API_KEY:
-        log("OTCHARTS_API_KEY missing")
+    global last_scan_time
+
+    log(
+        f"{VERSION} starting | OTC M1 | 15 CLOSED candles | "
+        f"direct alert {SIGNAL_SECONDS_MIN}-{SIGNAL_SECONDS_MAX}s before next candle | "
+        f"payout >= {MIN_PAYOUT:.0f}%"
+    )
+
+    if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        log("Missing OTCHARTS_API_KEY, TELEGRAM_TOKEN or TELEGRAM_CHAT_ID")
         sys.exit(1)
 
-    log(f"{VERSION} starting | M1 | {EXPIRATION}s | {SIGNAL_SECONDS_LEFT}s alert")
-    deadline = time.time() + MAX_WAIT_SECONDS
-
-    while True:
-        try:
-            eligible = get_eligible_symbols()
-            break
-        except RateLimitError as e:
-            if e.wait > MAX_RATE_LIMIT_SLEEP:
-                log(f"Rate limit active ({e.wait}s); exiting cleanly until reset")
-                sys.exit(0)
-            log(f"Rate limit; waiting {e.wait}s")
-            time.sleep(e.wait)
-
-    targets = eligible[:MAX_HISTORY_PAIRS]
-    histories = {}
-    with ThreadPoolExecutor(max_workers=HISTORY_WORKERS) as pool:
-        futs = {pool.submit(get_candles, x["symbol"]): x for x in targets}
-        for f in as_completed(futs):
-            try:
-                c = f.result()
-                if c:
-                    histories[futs[f]["symbol"]] = c
-            except RateLimitError as e:
-                log(f"History rate limit ({e.wait}s); stopping history fetch")
-                break
-            except Exception:
-                pass
-
-    ranked = [x for x in targets if x["symbol"] in histories]
-    log(f"Loaded {len(ranked)} active OTC markets")
-    if not ranked:
+    deadline = datetime.now(USER_TZ).timestamp() + MAX_WAIT_SECONDS
+    eligible = fetch_eligible_with_retry(deadline)
+    if not eligible:
+        log("No eligible OTC pairs")
         return
 
-    rot = 0
-    bars = {k: list(v) for k, v in histories.items()}
+    histories, ranked = download_histories(eligible)
+    if not ranked:
+        log("No pairs have enough closed candle history")
+        return
 
-    while time.time() < deadline:
-        now = time.time()
-        avail = [x for x in ranked if now >= pair_cooldown.get(x["symbol"], 0)]
-        if not avail:
-            time.sleep(5)
-            continue
+    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
+    current_bars = {}
+    reconnects = 0
+    last_scan_time = time.time()
 
-        batch = [avail[(rot + i) % len(avail)] for i in range(min(MAX_STREAM_PAIRS, len(avail)))]
-        rot = (rot + len(batch)) % len(avail)
-        syms = [x["symbol"] for x in batch]
-        pmap = {x["symbol"]: x["payout"] for x in batch}
-        batch_end = min(deadline, time.time() + BATCH_SECONDS)
-
+    while datetime.now(USER_TZ).timestamp() < deadline:
         try:
-            stream_batch(syms, pmap, bars, batch_end)
-        except RateLimitError as e:
-            if e.wait > MAX_RATE_LIMIT_SLEEP:
-                log(f"Stream rate limit ({e.wait}s); exiting cleanly")
-                return
-            log(f"Stream rate limit; sleeping {e.wait}s")
-            time.sleep(e.wait)
+            status = run_live_stream(
+                ranked[:active_limit], histories, current_bars, deadline
+            )
+            if status == "stop":
+                break
+
+            if status == "rescan":
+                refreshed_histories, refreshed_ranked = download_histories(eligible)
+                if refreshed_ranked:
+                    histories = refreshed_histories
+                    ranked = refreshed_ranked
+                    active_limit = min(MAX_STREAM_PAIRS, len(ranked))
+                    current_bars.clear()
+                last_scan_time = time.time()
+                continue
+
+            reconnects += 1
+            if reconnects > MAX_RECONNECTS:
+                break
+            time.sleep(2.0)
+
+        except StreamBadRequestError as exc:
+            log(f"Stream bad request: {exc}")
+            if active_limit > 1:
+                active_limit -= 1
+                time.sleep(1.5)
+                continue
+            break
+        except StreamRateLimitError as exc:
+            reconnects += 1
+            if reconnects > MAX_RECONNECTS:
+                break
+            wait = min(exc.retry_after, max(0, deadline - datetime.now(USER_TZ).timestamp()))
+            if wait <= 2:
+                break
+            log(f"Rate limited; wait {wait}s")
+            time.sleep(wait)
+        except Exception as exc:
+            reconnects += 1
+            log(f"Stream error: {exc}")
+            if reconnects > MAX_RECONNECTS:
+                break
+            time.sleep(3.0)
+
+    log(f"{VERSION} finished")
 
 
 if __name__ == "__main__":
