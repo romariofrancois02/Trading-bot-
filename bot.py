@@ -340,51 +340,81 @@ def upsert_tick(series, sym, ts, price):
     return bucket
 
 
+def _consume_stream(resp, pmap, series, batch_end):
+    for raw_line in resp.iter_lines(decode_unicode=True):
+        now_ts = time.time()
+        if now_ts >= batch_end:
+            break
+        if not raw_line or not raw_line.startswith("data:"):
+            continue
+        payload = raw_line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            ev = json.loads(payload)
+        except Exception:
+            continue
+
+        sym = (ev.get("symbol") or "").strip()
+        if sym not in pmap:
+            continue
+        raw_price = ev.get("price", ev.get("close"))
+        if raw_price is None:
+            continue
+        price = float(raw_price)
+        ts = norm_ts(ev.get("time") or now_ts)
+
+        bucket = upsert_tick(series, sym, ts, price)
+        secs_left = (bucket + TIMEFRAME) - now_ts
+        if 0 < secs_left <= SIGNAL_SECONDS_LEFT:
+            if sent_candles.get(sym) == bucket:
+                continue
+            candles = series.get(sym, [])
+            if len(candles) < MIN_CANDLES:
+                continue
+            next_dt = datetime.fromtimestamp(bucket + TIMEFRAME, tz=USER_TZ)
+            entry_str = next_dt.strftime("%H:%M:%S")
+            sig, msg, sc = evaluate_price_action(candles, sym, pmap[sym], entry_str)
+            if sig:
+                sent_candles[sym] = bucket
+                log(f"Signal {sig} {sym} score={sc}")
+                send_telegram(msg)
+
+
 def stream_batch(syms, pmap, series, batch_end):
-    params = {"venue": VENUE, "symbols": ",".join(syms), "tf": TIMEFRAME}
+    params = {"venue": VENUE, "symbol": ",".join(syms), "tf": TIMEFRAME}
     resp = None
     try:
         resp = api_get("/v1/stream", params=params, stream=True)
-        for raw_line in resp.iter_lines(decode_unicode=True):
-            now_ts = time.time()
-            if now_ts >= batch_end:
-                break
-            if not raw_line or not raw_line.startswith("data:"):
-                continue
-            payload = raw_line[5:].strip()
-            if not payload or payload == "[DONE]":
-                continue
-            try:
-                ev = json.loads(payload)
-            except Exception:
-                continue
-
-            sym = (ev.get("symbol") or "").strip()
-            if sym not in pmap:
-                continue
-            raw_price = ev.get("price", ev.get("close"))
-            if raw_price is None:
-                continue
-            price = float(raw_price)
-            ts = norm_ts(ev.get("time") or now_ts)
-
-            bucket = upsert_tick(series, sym, ts, price)
-            secs_left = (bucket + TIMEFRAME) - now_ts
-            if 0 < secs_left <= SIGNAL_SECONDS_LEFT:
-                if sent_candles.get(sym) == bucket:
-                    continue
-                candles = series.get(sym, [])
-                if len(candles) < MIN_CANDLES:
-                    continue
-                next_dt = datetime.fromtimestamp(bucket + TIMEFRAME, tz=USER_TZ)
-                entry_str = next_dt.strftime("%H:%M:%S")
-                sig, msg, sc = evaluate_price_action(candles, sym, pmap[sym], entry_str)
-                if sig:
-                    sent_candles[sym] = bucket
-                    log(f"Signal {sig} {sym} score={sc}")
-                    send_telegram(msg)
+        _consume_stream(resp, pmap, series, batch_end)
     except RateLimitError:
         raise
+    except requests.HTTPError as e:
+        code = e.response.status_code if e.response is not None else "?"
+        body = ""
+        if e.response is not None:
+            try:
+                body = e.response.text[:200]
+            except Exception:
+                pass
+        log(f"Stream HTTP {code} (batch): {body}")
+        # Fallback 1-pa-1 pou premye pè si pakèt la refize (pa egzanp senbòl #)
+        if len(syms) > 1:
+            one_resp = None
+            try:
+                one_resp = api_get(
+                    "/v1/stream",
+                    params={"venue": VENUE, "symbol": syms[0], "tf": TIMEFRAME},
+                    stream=True,
+                )
+                _consume_stream(one_resp, pmap, series, batch_end)
+            except RateLimitError:
+                raise
+            except Exception as fe:
+                log(f"Stream fallback error ({syms[0]}): {fe}")
+            finally:
+                if one_resp is not None:
+                    one_resp.close()
     except Exception as e:
         log(f"Stream error: {e}")
     finally:
