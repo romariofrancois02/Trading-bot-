@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 # =====================================================
 # ROMARIO PRO — SCANNER 20 BOUJI (M1) + WOTASYON 5 PÈ
 # - Analiz 20 bouji: Liy Gri (touches) + Rejè (DOWN) / Rebondisman (UP) + Pullback
-# - Filtè: flat, small_body, fatig 4 bouji menm koulè
+# - Filtè: flat, flat_box, small_body, fatig 4 bouji menm koulè
 # - Wotasyon 5 NOUVO pè chak 60s (pa repete menm yo)
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
@@ -380,6 +380,10 @@ def analyze_20_candles(pair: str, candles: list):
     if height == 0:
         return None, "flat"
 
+    last_6 = c20[-6:]
+    if (max(c["high"] for c in last_6) - min(c["low"] for c in last_6)) < (height * 0.25):
+        return None, "flat_box"
+
     tol = height * 0.08
     body = abs(b20["close"] - b20["open"])
     if body < (sum(abs(c["close"] - c["open"]) for c in c20) / 20.0) * 0.45:
@@ -427,13 +431,20 @@ def analyze_20_candles(pair: str, candles: list):
         and (res - b20["close"]) > body * 0.7
     ):
         sig, d, rsn = "CALL 🟢", "CALL", f"Tandans UP + Rebondisman Liy Gri ({touches}x)"
-    # 4C. Pullback ak Tandans -> CALL / PUT
-    elif up and green and b19["close"] < b19["open"] and (res - b20["close"]) > body:
+    # 4C. Pullback ak Tandans -> CALL / PUT (Avèk menm verou 35% + Liy Gri)
+    elif (
+        up
+        and green
+        and b19["close"] < b19["open"]
+        and b20["close"] > grey
+        and (res - b20["close"]) > height * 0.35
+    ):
         sig, d, rsn = "CALL 🟢", "CALL", "Pullback Tandans Montan"
     elif (
         dn
         and red
         and b19["close"] > b19["open"]
+        and b20["close"] < grey
         and (b20["close"] - sup) > height * 0.35
     ):
         sig, d, rsn = "PUT 🔴", "PUT", "Pullback Tandans Desandan"
