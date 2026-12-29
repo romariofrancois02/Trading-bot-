@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 # =====================================================
 # ROMARIO PRO — SCANNER 20 BOUJI (M1) + WOTASYON 5 PÈ
 # - Analiz 20 bouji: Liy Gri (touches) + Rejè (DOWN) / Rebondisman (UP) + Pullback
-# - Filtè: flat, flat_box, small_body, fatig 4 bouji menm koulè
+# - Filtè: flat, skip_flat_box, skip_ping_pong, skip_small_body, skip_fatigue
 # - Wotasyon 5 NOUVO pè chak 60s (pa repete menm yo)
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
@@ -380,26 +380,29 @@ def analyze_20_candles(pair: str, candles: list):
     if height == 0:
         return None, "flat"
 
+    # 1. SKIP VYE MACHE: Ti bwat plat & Mache Ping-Pong (Vèt-Wouj-Vèt-Wouj)
     last_6 = c20[-6:]
     if (max(c["high"] for c in last_6) - min(c["low"] for c in last_6)) < (height * 0.25):
-        return None, "flat_box"
+        return None, "skip_flat_box"
 
+    colors_5 = ["G" if c["close"] > c["open"] else "R" for c in c20[-5:]]
+    if colors_5 in (["G", "R", "G", "R", "G"], ["R", "G", "R", "G", "R"]):
+        return None, "skip_ping_pong"
+
+    # 2. SKIP TI BOUJI FÈB & 4 BOUJI FATIGE
     tol = height * 0.08
     body = abs(b20["close"] - b20["open"])
     if body < (sum(abs(c["close"] - c["open"]) for c in c20) / 20.0) * 0.45:
-        return None, "small_body"
+        return None, "skip_small_body"
 
-    # 5. Bloke fatig 4 bouji menm koulè
-    colors = ["G" if c["close"] > c["open"] else "R" for c in c20[-4:]]
-    if colors in (["G", "G", "G", "G"], ["R", "R", "R", "R"]):
-        return None, "fatigue"
+    if colors_5[-4:] in (["G", "G", "G", "G"], ["R", "R", "R", "R"]):
+        return None, "skip_fatigue"
 
-    # 2. Trase Liy Gri a (kote pri a frape plis fwa)
+    # 3. TRASE LIY GRI A & TANDANS 20 BOUJI YO
     pts = [c["high"] for c in c20[:-1]] + [c["low"] for c in c20[:-1]]
     grey = max(pts, key=lambda p: sum(1 for x in pts if abs(x - p) <= tol))
     touches = sum(1 for x in pts if abs(x - grey) <= tol)
 
-    # 1. Tandans 20 bouji yo
     up = (
         max(c["high"] for c in c20[10:]) > max(c["high"] for c in c20[:10])
         and min(c["low"] for c in c20[10:]) > min(c["low"] for c in c20[:10])
@@ -411,33 +414,33 @@ def analyze_20_candles(pair: str, candles: list):
     green, red = b20["close"] > b20["open"], b20["close"] < b20["open"]
 
     sig, d, rsn = None, None, ""
-    # 4A. Rejè sou Liy Gri -> SÈLMAN si tandans lan se DOWN (dn)
+    # 4A. Tandans DOWN + Rejè Liy Gri -> PUT
     if (
         dn
         and touches >= 2
         and red
         and abs(b20["high"] - grey) <= tol
         and b20["close"] < grey
-        and (b20["close"] - sup) > body * 0.7
+        and (b20["close"] - sup) > height * 0.25
     ):
         sig, d, rsn = "PUT 🔴", "PUT", f"Tandans DOWN + Rejè Liy Gri ({touches}x)"
-    # 4B. Rebondisman sou Liy Gri -> SÈLMAN si tandans lan se UP (up)
+    # 4B. Tandans UP + Rebondisman Liy Gri -> CALL
     elif (
         up
         and touches >= 2
         and green
         and abs(b20["low"] - grey) <= tol
         and b20["close"] > grey
-        and (res - b20["close"]) > body * 0.7
+        and (res - b20["close"]) > height * 0.25
     ):
         sig, d, rsn = "CALL 🟢", "CALL", f"Tandans UP + Rebondisman Liy Gri ({touches}x)"
-    # 4C. Pullback ak Tandans -> CALL / PUT (Avèk menm verou 35% + Liy Gri)
+    # 4C. Pullback ak Tandans + Espas Lib (Bloke Plafon/Plancher)
     elif (
         up
         and green
         and b19["close"] < b19["open"]
         and b20["close"] > grey
-        and (res - b20["close"]) > height * 0.35
+        and (res - b20["close"]) > height * 0.30
     ):
         sig, d, rsn = "CALL 🟢", "CALL", "Pullback Tandans Montan"
     elif (
@@ -445,7 +448,7 @@ def analyze_20_candles(pair: str, candles: list):
         and red
         and b19["close"] > b19["open"]
         and b20["close"] < grey
-        and (b20["close"] - sup) > height * 0.35
+        and (b20["close"] - sup) > height * 0.30
     ):
         sig, d, rsn = "PUT 🔴", "PUT", "Pullback Tandans Desandan"
 
@@ -918,7 +921,6 @@ def main():
                 break
 
             active_limit = min(MAX_STREAM_PAIRS, len(ranked))
-            # Chwazi 5 pè ki nan wotasyon aktyèl la
             batch = [
                 ranked[(pair_offset + i) % len(ranked)]
                 for i in range(active_limit)
@@ -930,10 +932,8 @@ def main():
                 break
 
             if status == "rescan":
-                # Avanse sou 5 PWOCHEN pè lajan yo (pa repete menm yo!)
                 pair_offset = (pair_offset + active_limit) % len(ranked)
                 current_bars.clear()
-                # Rafrechi istwa 5 nouvo pè sa yo sèlman pou l rapid
                 next_batch = [
                     ranked[(pair_offset + i) % len(ranked)]
                     for i in range(active_limit)
