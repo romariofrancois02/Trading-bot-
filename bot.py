@@ -8,6 +8,7 @@ import requests
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 # =====================================================
 # ROMARIO PRO — SCANNER 20 BOUJI (M1) + WOTASYON 5 PÈ
@@ -62,7 +63,17 @@ API_READ_TIMEOUT = 10
 TELEGRAM_ATTEMPTS = 3
 TELEGRAM_TIMEOUT = (2, 5)
 
-USER_TZ = timezone(timedelta(hours=-5))
+
+def get_florida_tz():
+    try:
+        tz = ZoneInfo("America/New_York")
+        datetime.now(tz)
+        return tz
+    except Exception:
+        return timezone(timedelta(hours=-5))
+
+
+USER_TZ = get_florida_tz()
 
 API_KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
@@ -305,6 +316,7 @@ def send_telegram_fn(message, parse_mode="HTML"):
 
 def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote=None):
     quote = entry_quote if entry_quote is not None else signal_data["ref_quote"]
+    tz_label = datetime.now(USER_TZ).tzname() or "EST"
 
     if "ema_25" in signal_data:
         map_line = (
@@ -326,7 +338,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🤖 {VERSION}\n"
         f"📊 <b>Pè Lajan:</b> {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
         f"🎯 <b>Direksyon:</b> {signal_data['signal']}\n"
-        f"⏱ <b>Ekspirasyon:</b> 1 Minit (Antre nan {entry_time_str} UTC-5)\n"
+        f"⏱ <b>Ekspirasyon:</b> 1 Minit (Antre nan {entry_time_str} {tz_label})\n"
         f"💡 <b>Rezon:</b> {signal_data['reason']}\n"
         f"📈 <b>Pri Aktif:</b> {format_price(quote)}\n"
         f"{map_line}"
@@ -418,7 +430,12 @@ def analyze_20_candles(pair: str, candles: list):
     # 4C. Pullback ak Tandans -> CALL / PUT
     elif up and green and b19["close"] < b19["open"] and (res - b20["close"]) > body:
         sig, d, rsn = "CALL 🟢", "CALL", "Pullback Tandans Montan"
-    elif dn and red and b19["close"] > b19["open"] and (b20["close"] - sup) > body:
+    elif (
+        dn
+        and red
+        and b19["close"] > b19["open"]
+        and (b20["close"] - sup) > height * 0.35
+    ):
         sig, d, rsn = "PUT 🔴", "PUT", "Pullback Tandans Desandan"
 
     if sig:
@@ -851,7 +868,8 @@ def fetch_eligible_with_retry(deadline):
 def main():
     global last_scan_time
 
-    log(f"{VERSION} starting | M1 | expiry 60s | min payout {MIN_PAYOUT:.0f}%")
+    fl_now = datetime.now(USER_TZ).strftime("%I:%M %p %Z")
+    log(f"{VERSION} starting | Florida time: {fl_now} | M1 | expiry 60s | min payout {MIN_PAYOUT:.0f}%")
 
     if not API_KEY or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log("Missing credentials: set OTCHARTS_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID")
