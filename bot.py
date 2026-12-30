@@ -40,7 +40,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
-SIGNAL_WINDOW_MAX = 12.0
+SIGNAL_WINDOW_MAX = 10.0
 SIGNAL_WINDOW_MIN = 8.0
 
 # Skip dead/broken 503 OTC symbols
