@@ -40,7 +40,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
-SIGNAL_WINDOW_MAX = 10.0
+SIGNAL_WINDOW_MAX = 12.0
 SIGNAL_WINDOW_MIN = 8.0
 
 # Skip dead/broken 503 OTC symbols
@@ -427,10 +427,22 @@ def analyze_20_candles(pair: str, candles: list):
         and (res - b20["close"]) > body * 0.7
     ):
         sig, d, rsn = "CALL 🟢", "CALL", f"Tandans UP + Rebondisman Liy Gri ({touches}x)"
-    # 4C. Pullback ak Tandans -> CALL / PUT (Menm jan ak 9/1 WIN, sèlman bloke 18% bout yo)
-    elif up and green and b19["close"] < b19["open"] and (res - b20["close"]) > height * 0.18:
+    # 4C. Pullback ak Tandans -> CALL / PUT
+    elif (
+        up
+        and green
+        and b19["close"] < b19["open"]
+        and b20["close"] > grey
+        and (res - b20["close"]) > height * 0.18
+    ):
         sig, d, rsn = "CALL 🟢", "CALL", "Pullback Tandans Montan"
-    elif dn and red and b19["close"] > b19["open"] and (b20["close"] - sup) > height * 0.18:
+    elif (
+        dn
+        and red
+        and b19["close"] > b19["open"]
+        and b20["close"] < grey
+        and (b20["close"] - sup) > height * 0.18
+    ):
         sig, d, rsn = "PUT 🔴", "PUT", "Pullback Tandans Desandan"
 
     if sig:
