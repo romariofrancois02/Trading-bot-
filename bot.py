@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 # =====================================================
 # ROMARIO PRO — SCANNER 20 BOUJI (M1) + WOTASYON 5 PÈ
 # - Analiz 20 bouji: Liy Gri (touches) + Rejè (DOWN) / Rebondisman (UP) + Pullback
-# - Filtè: flat, small_body, fatig 4 bouji menm koulè
+# - Filtè: flat, small_body, fatig 4 bouji menm koulè, blokaj ping-pong 25%
 # - Wotasyon 5 NOUVO pè chak 60s (pa repete menm yo)
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
@@ -40,7 +40,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
-SIGNAL_WINDOW_MAX = 10.0
+SIGNAL_WINDOW_MAX = 12.0
 SIGNAL_WINDOW_MIN = 8.0
 
 # Skip dead/broken 503 OTC symbols
@@ -395,13 +395,13 @@ def analyze_20_candles(pair: str, candles: list):
     grey = max(pts, key=lambda p: sum(1 for x in pts if abs(x - p) <= tol))
     touches = sum(1 for x in pts if abs(x - grey) <= tol)
 
-    # Tandans 20 bouji yo
+    # Tandans 20 bouji yo (Bloke sèlman gwo vag ping-pong, kenbe vitès siyal yo)
     up = (
         max(c["high"] for c in c20[10:]) > max(c["high"] for c in c20[:10])
-        and min(c["low"] for c in c20[10:]) > min(c["low"] for c in c20[:10])
+        and min(c["low"] for c in c20[10:]) > sup + (height * 0.25)
     )
     dn = (
-        max(c["high"] for c in c20[10:]) < max(c["high"] for c in c20[:10])
+        max(c["high"] for c in c20[10:]) < res - (height * 0.25)
         and min(c["low"] for c in c20[10:]) < min(c["low"] for c in c20[:10])
     )
     green, red = b20["close"] > b20["open"], b20["close"] < b20["open"]
@@ -427,10 +427,22 @@ def analyze_20_candles(pair: str, candles: list):
         and (res - b20["close"]) > body * 0.7
     ):
         sig, d, rsn = "CALL 🟢", "CALL", f"Tandans UP + Rebondisman Liy Gri ({touches}x)"
-    # 4C. Pullback ak Tandans -> CALL / PUT (Menm jan ak 9/1 WIN, sèlman bloke 18% bout yo)
-    elif up and green and b19["close"] < b19["open"] and (res - b20["close"]) > height * 0.18:
+    # 4C. Pullback ak Tandans -> CALL / PUT
+    elif (
+        up
+        and green
+        and b19["close"] < b19["open"]
+        and b20["close"] > grey
+        and (res - b20["close"]) > height * 0.18
+    ):
         sig, d, rsn = "CALL 🟢", "CALL", "Pullback Tandans Montan"
-    elif dn and red and b19["close"] > b19["open"] and (b20["close"] - sup) > height * 0.18:
+    elif (
+        dn
+        and red
+        and b19["close"] > b19["open"]
+        and b20["close"] < grey
+        and (b20["close"] - sup) > height * 0.18
+    ):
         sig, d, rsn = "PUT 🔴", "PUT", "Pullback Tandans Desandan"
 
     if sig:
