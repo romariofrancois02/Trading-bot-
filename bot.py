@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 # ROMARIO PRO — SCANNER 20 BOUJI (M1) + WOTASYON 5 PÈ
 # - Analiz 20 bouji: Liy Gri (touches) + Rejè (DOWN) / Rebondisman (UP) + Pullback
 # - Filtè: flat, small_body, fatig 4 bouji menm koulè, blokaj ping-pong 25%
+# - Nòt konfyans (65% - 92%) sou chak siyal valide
 # - Wotasyon 5 NOUVO pè chak 60s (pa repete menm yo)
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
@@ -40,7 +41,7 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
-SIGNAL_WINDOW_MAX = 10.0
+SIGNAL_WINDOW_MAX = 12.0
 SIGNAL_WINDOW_MIN = 8.0
 
 # Skip dead/broken 503 OTC symbols
@@ -317,6 +318,8 @@ def send_telegram_fn(message, parse_mode="HTML"):
 def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote=None):
     quote = entry_quote if entry_quote is not None else signal_data["ref_quote"]
     tz_label = datetime.now(USER_TZ).tzname() or "EST"
+    conf = signal_data.get("confidence")
+    conf_text = f" (Konfyans: {conf}%)" if conf is not None else ""
 
     if "ema_25" in signal_data:
         map_line = (
@@ -337,7 +340,7 @@ def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote
         f"🚨 <b>SIYAL SCANNÈ 20 BOUJI (M1)</b> 🚨\n\n"
         f"🤖 {VERSION}\n"
         f"📊 <b>Pè Lajan:</b> {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-        f"🎯 <b>Direksyon:</b> {signal_data['signal']}\n"
+        f"🎯 <b>Direksyon:</b> {signal_data['signal']}{conf_text}\n"
         f"⏱ <b>Ekspirasyon:</b> 1 Minit (Antre nan {entry_time_str} {tz_label})\n"
         f"💡 <b>Rezon:</b> {signal_data['reason']}\n"
         f"📈 <b>Pri Aktif:</b> {format_price(quote)}\n"
@@ -446,9 +449,16 @@ def analyze_20_candles(pair: str, candles: list):
         sig, d, rsn = "PUT 🔴", "PUT", "Pullback Tandans Desandan"
 
     if sig:
+        # Kalkile pousantaj konfyans (65% - 92%) menm jan ak je nou
+        conf = 82 if touches >= 2 else 74
+        if (d == "CALL" and b20["close"] > grey) or (d == "PUT" and b20["close"] < grey):
+            conf += 5
+        conf = min(92, max(65, conf))
+
         return {
             "signal": sig,
             "direction": d,
+            "confidence": conf,
             "reason": rsn,
             "structure": "UP" if up else ("DOWN" if dn else "RANGE"),
             "ref_quote": b20["close"],
@@ -707,8 +717,8 @@ def run_live_stream(monitored, histories, current_bars, deadline):
         }
 
         log(
-            f"{sym}: FINAL {signal_data['direction']} payout={payout:.0f}% "
-            f"next candle {entry_str}"
+            f"{sym}: FINAL {signal_data['direction']} conf={signal_data.get('confidence', '-')}% "
+            f"payout={payout:.0f}% next candle {entry_str}"
         )
         return True
 
