@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 # ROMARIO PRO — SCANNER 20 BOUJI (M1) + WOTASYON 5 PÈ
 # - Analiz 20 bouji: Liy Gri (touches) + Rejè (DOWN) / Rebondisman (UP) + Pullback
 # - Filtè: flat, small_body, fatig 4 bouji menm koulè, blokaj ping-pong 25%
-# - Nòt konfyans (65% - 92%) sou chak siyal valide
+# - Nòt kalite / konfyans (50% - 92%) sou chak siyal valide
 # - Wotasyon 5 NOUVO pè chak 60s (pa repete menm yo)
 # - Voye siyal final 10s avan pwochen bouji a (pa gen PREPARE / ANILE)
 # - Kenbe estimasyon WIN / LOSS + filtè payout >= 92%
@@ -41,8 +41,8 @@ CANDLE_LIMIT = 150
 MIN_CANDLES = 20
 
 # Voye siyal final ~10s avan pwochen bouji a (fenèt 8s - 12s)
-SIGNAL_WINDOW_MAX = 11.0
-SIGNAL_WINDOW_MIN = 9.5
+SIGNAL_WINDOW_MAX = 12.0
+SIGNAL_WINDOW_MIN = 8.0
 
 # Skip dead/broken 503 OTC symbols
 SKIP_SYMBOLS = {"LBPUSD_otc", "LBPUSD-OTC", "LBPUSD-otc"}
@@ -316,36 +316,13 @@ def send_telegram_fn(message, parse_mode="HTML"):
 
 
 def format_signal_message(pair, payout, entry_time_str, signal_data, entry_quote=None):
-    quote = entry_quote if entry_quote is not None else signal_data["ref_quote"]
     tz_label = datetime.now(USER_TZ).tzname() or "EST"
-    conf = signal_data.get("confidence")
-    conf_text = f" (Konfyans: {conf}%)" if conf is not None else ""
-
-    if "ema_25" in signal_data:
-        map_line = (
-            f"📏 <b>Kat 25 Bouji:</b> EMA={format_price(signal_data['ema_25'])} | "
-            f"Mid={format_price(signal_data['midpoint_25'])} | "
-            f"Sup={format_price(signal_data['support_25'])} | "
-            f"Res={format_price(signal_data['resistance_25'])}\n"
-        )
-    else:
-        map_line = (
-            f"📏 <b>Kat 20 Bouji ({signal_data.get('structure', '-')}):</b> "
-            f"Gri={format_price(signal_data['midpoint'])} ({signal_data.get('touches', 0)}x) | "
-            f"Sup={format_price(signal_data['support'])} | "
-            f"Res={format_price(signal_data['resistance'])}\n"
-        )
+    conf = signal_data.get("confidence", 85)
 
     return (
-        f"🚨 <b>SIYAL SCANNÈ 20 BOUJI (M1)</b> 🚨\n\n"
-        f"🤖 {VERSION}\n"
-        f"📊 <b>Pè Lajan:</b> {format_display_pair(pair)} (Payout: {payout:.0f}%)\n"
-        f"🎯 <b>Direksyon:</b> {signal_data['signal']}{conf_text}\n"
-        f"⏱ <b>Ekspirasyon:</b> 1 Minit (Antre nan {entry_time_str} {tz_label})\n"
-        f"💡 <b>Rezon:</b> {signal_data['reason']}\n"
-        f"📈 <b>Pri Aktif:</b> {format_price(quote)}\n"
-        f"{map_line}"
-        f"⚠️ Siyal teknik, pa garanti WIN. Verifye sou demo."
+        f"📊 <b>{format_display_pair(pair)}</b> ({payout:.0f}%)\n"
+        f"🎯 <b>{signal_data['signal']} — {conf}%</b>\n"
+        f"⏱ Antre: <b>{entry_time_str} {tz_label}</b> (1 Minit)"
     )
 
 
@@ -449,11 +426,15 @@ def analyze_20_candles(pair: str, candles: list):
         sig, d, rsn = "PUT 🔴", "PUT", "Pullback Tandans Desandan"
 
     if sig:
-        # Kalkile pousantaj konfyans (65% - 92%) menm jan ak je nou
-        conf = 82 if touches >= 2 else 74
+        # Kalkile yon nòt kalite (50% - 92%) selon fòs estrikti a
+        room = ((res - b20["close"]) if d == "CALL" else (b20["close"] - sup)) / height
+        conf = 50
+        conf += min(18, touches * 3)  # Plis Liy Gri a touche, plis li solid
         if (d == "CALL" and b20["close"] > grey) or (d == "PUT" and b20["close"] < grey):
-            conf += 5
-        conf = min(92, max(65, conf))
+            conf += 12  # Pri a anfavè Liy Gri a
+        if room >= 0.35:
+            conf += 12  # Anpil espas lib devan pri a
+        conf = min(92, max(50, conf))
 
         return {
             "signal": sig,
